@@ -1,6 +1,11 @@
-src/main/kotlin/uniffi/
-src/main/jniLibs/
+# Build outputs copied in by scripts/build-library.sh
+wallet/src/main/kotlin/uniffi/
+wallet/src/main/jniLibs/
+wallet/src/main/assets/rust-commit.txt
+wallet/src/test/resources/darwin-aarch64/
 build/
+*/build/
 .gradle/
+.kotlin/
 local.properties
 results/

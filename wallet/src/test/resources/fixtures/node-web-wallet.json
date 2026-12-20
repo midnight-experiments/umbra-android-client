@@ -1,0 +1,176 @@
+{
+ "about": "The web wallet's node client (src/send/node.ts) on a recorded metadata and a made-up wallet's proved transaction, for NodeTests. Written by scripts/node-web-wallet.mts fixture.",
+ "metadata": {
+  "file": "preprod-metadata.bin",
+  "bytes": 118290,
+  "sha256": "452359103e3598e3720d28b0537f0bb89f1b8614de816928f4a3fc8732650afb",
+  "version": 14,
+  "lookup": 328,
+  "pallets": 30,
+  "extrinsicVersions": [
+   4
+  ]
+ },
+ "midnight": {
+  "pallet": 5,
+  "call": 0,
+  "fields": 1
+ },
+ "transaction": {
+  "file": "transfer-proved.bin",
+  "bytes": 13378,
+  "sha256": "e33f2e884dd39464de9c5ac2fbcaff1bf995ed37b3e07ed0f615f0add0eaad1f"
+ },
+ "extrinsic": {
+  "bytes": 13385,
+  "head": "1dd104050009d16d",
+  "sha256": "855d196b040afee3be75da837ab94847b0c077d02fc43172f49512cb7e093b46"
+ },
+ "verdicts": [
+  {
+   "answer": "0x00",
+   "verdict": null
+  },
+  {
+   "answer": "0x0000",
+   "verdict": null
+  },
+  {
+   "answer": "0x010000",
+   "verdict": "invalid: Call"
+  },
+  {
+   "answer": "0x010001",
+   "verdict": "invalid: Payment"
+  },
+  {
+   "answer": "0x010004",
+   "verdict": "invalid: BadProof"
+  },
+  {
+   "answer": "0x0100072a",
+   "verdict": "invalid: Custom 42"
+  },
+  {
+   "answer": "0x01000a",
+   "verdict": "invalid: BadSigner"
+  },
+  {
+   "answer": "0x010014",
+   "verdict": "invalid: error 20"
+  },
+  {
+   "answer": "0x010100",
+   "verdict": "unknown: CannotLookup"
+  },
+  {
+   "answer": "0x010101",
+   "verdict": "unknown: NoUnsignedValidator"
+  },
+  {
+   "answer": "0x010102ff",
+   "verdict": "unknown: Custom 255"
+  },
+  {
+   "answer": "0x010103",
+   "verdict": "unknown: error 3"
+  },
+  {
+   "answer": "0x01",
+   "verdict": "unknown: error undefined"
+  },
+  {
+   "answer": "0x",
+   "verdict": "unknown: error undefined"
+  }
+ ],
+ "compacts": [
+  {
+   "value": "0",
+   "compact": "00",
+   "decoded": "0"
+  },
+  {
+   "value": "1",
+   "compact": "04",
+   "decoded": "1"
+  },
+  {
+   "value": "63",
+   "compact": "fc",
+   "decoded": "63"
+  },
+  {
+   "value": "64",
+   "compact": "0101",
+   "decoded": "64"
+  },
+  {
+   "value": "16383",
+   "compact": "fdff",
+   "decoded": "16383"
+  },
+  {
+   "value": "16384",
+   "compact": "02000100",
+   "decoded": "16384"
+  },
+  {
+   "value": "1073741823",
+   "compact": "feffffff",
+   "decoded": "1073741823"
+  },
+  {
+   "value": "1073741824",
+   "compact": "0300000040",
+   "decoded": "1073741824"
+  },
+  {
+   "value": "4294967295",
+   "compact": "03ffffffff",
+   "decoded": "4294967295"
+  },
+  {
+   "value": "18446744073709551615",
+   "compact": "13ffffffffffffffff",
+   "decoded": "18446744073709551615"
+  },
+  {
+   "value": "28948022309329048855892746252171976963317496166410141009864396001978282422329",
+   "compact": "733930000000000000000000000000000000000000000000000000000000000040",
+   "decoded": "28948022309329048855892746252171976963317496166410141009864396001978282422329"
+  }
+ ],
+ "refusals": [
+  {
+   "method": "author_submitAndWatchExtrinsic",
+   "error": {
+    "code": 1010,
+    "message": "Invalid Transaction",
+    "data": "Transaction has a bad signature"
+   },
+   "text": "author_submitAndWatchExtrinsic: Invalid Transaction (Transaction has a bad signature)"
+  },
+  {
+   "method": "state_call",
+   "error": {
+    "code": -32000,
+    "message": "Client error",
+    "data": {
+     "nested": [
+      1,
+      "two"
+     ]
+    }
+   },
+   "text": "state_call: Client error ({\"nested\":[1,\"two\"]})"
+  },
+  {
+   "method": "chain_getHeader",
+   "error": {
+    "code": -32601
+   },
+   "text": "chain_getHeader: refused"
+  }
+ ]
+}

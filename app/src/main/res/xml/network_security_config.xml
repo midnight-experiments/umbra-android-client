@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- TLS by default; the app allows plain HTTP and WebSocket (http://, ws://) to local addresses only (loopback, the
+     emulator's host 10.0.2.2, private and link-local networks, .local names), and refuses them to any other address
+     before a request is made. The system's own trust anchors only. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

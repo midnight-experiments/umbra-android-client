@@ -1,0 +1,34 @@
+umbra-android-client
+Copyright (c) 2026 The umbra-android-client contributors
+
+Licensed under either of the Apache License, Version 2.0 (LICENSE-APACHE) or the MIT License (LICENSE-MIT), at your
+option, except the part named below as Apache-2.0 only: wallet/src/main/kotlin/umbra/client/. It is derived from
+Apache-2.0 work and is licensed under the Apache License, Version 2.0 only; each of its files says so in its first
+lines.
+
+This repository holds work of others:
+
+- vendor/umbradb/: the test vectors of UmbraDB's private sync (test/private-sync/vectors/), copied unchanged from
+  UmbraDB, https://github.com/midnightntwrk/umbradb; vendor/umbradb/COMMIT names the commit they were copied from.
+  Licensed under the Apache License, Version 2.0; the licence text is vendor/umbradb/LICENSE.
+- wallet/src/main/kotlin/umbra/client/: a Kotlin port of UmbraDB's private-sync client code, written in TypeScript in
+  https://github.com/midnightntwrk/umbradb, which is licensed under the Apache License, Version 2.0. It is ported
+  through the Swift port in https://github.com/midnight-experiments/umbra-ios-client (Sources/UmbraClient/,
+  Apache-2.0 only). Each file names the file it is ported from. Apache-2.0 only.
+- The rest of wallet/ and app/, and the scripts: ported from the iOS wallet,
+  https://github.com/midnight-experiments/umbra-ios-client (commit 70365fb), whose other parts are licensed under
+  the MIT License or the Apache License, Version 2.0, at your option.
+
+The library and the app link work of others that this repository does not hold:
+
+- The Rust library ps_client of https://github.com/midnight-experiments/universal-gpu-reinspire-client, licensed under
+  the Apache License, Version 2.0. scripts/build-library.sh builds it; wallet/src/main/jniLibs/,
+  wallet/src/main/kotlin/uniffi/, wallet/src/main/assets/rust-commit.txt and wallet/src/test/resources/darwin-aarch64/
+  are build outputs and are not committed.
+- Through that library, the Midnight ledger's crates (midnight-ledger-v9, midnight-zswap and the crates they take),
+  licensed under the Apache License, Version 2.0, and the other crates that library's lock file lists, each under the
+  licence its own manifest names. That repository's NOTICE lists them.
+- Libraries from Maven, named with their versions in the Gradle files: AndroidX and Jetpack Compose, the Kotlin
+  standard library, kotlinx.coroutines, kotlinx.serialization, OkHttp, Okio and Guava's ListenableFuture, licensed
+  under the Apache License, Version 2.0; and JNA, licensed under the Apache License, Version 2.0 or the LGPL,
+  version 2.1 or later, at your option.

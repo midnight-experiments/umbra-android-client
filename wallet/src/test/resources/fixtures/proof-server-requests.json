@@ -1,0 +1,46 @@
+{
+  "madeWith": "@midnightntwrk/ledger-v9 1.0.1 in Node v24.9.0",
+  "what": "the payload of each /prove request the web wallet's proofServer sends for the test transactions, in the order the ledger asks for them",
+  "transactions": {
+    "zswap-transfer": {
+      "unproven": {
+        "bytes": 2204,
+        "sha256": "48c40b14c1246c36e58b805b7d6ba452bd38b9ade75ce9440ad1d6b054ee1f39"
+      },
+      "requests": [
+        {
+          "keyLocation": "midnight/zswap/spend",
+          "overwriteBindingInput": null,
+          "bytes": 598,
+          "sha256": "ebe884f901d315fb3e413a93b178e59d15a201981f5418946c7445dc8886130a"
+        },
+        {
+          "keyLocation": "midnight/zswap/output",
+          "overwriteBindingInput": null,
+          "bytes": 484,
+          "sha256": "4dcb8577eab37747547ca43f05b4b365375b4d11f04e7125fb03f17e5401d026"
+        },
+        {
+          "keyLocation": "midnight/zswap/output",
+          "overwriteBindingInput": null,
+          "bytes": 483,
+          "sha256": "57b103fa74039411e961c777fc36a090944f9914b796f59f7ce3b4593f24a625"
+        }
+      ]
+    },
+    "dust-spend": {
+      "unproven": {
+        "bytes": 1393,
+        "sha256": "116d1d73768b1b77645531469ea51d516cbbfd48e99bcca6175e779706ea7d92"
+      },
+      "requests": [
+        {
+          "keyLocation": "midnight/dust/spend",
+          "overwriteBindingInput": "13590119412769528198048689536446346338329036597491785978004329232854695235244",
+          "bytes": 1187,
+          "sha256": "9b3b73824eca96349b47836b238ae99ebe487f2fd51db9f7e047a0164f428fa7"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,315 @@
+// The fixture wallet of the UI tests, in debug builds only: a wallet whose coins, Dust chains and sync report are made
+// up here, so the tests can open a token's rows, a coin's details and the Send form's checks without a secret. The UI
+// tests start the app with `-UmbraUITestFixture` (an intent extra, `LaunchArguments`); a release build has no such
+// code.
+//
+// Its keys are those of the BIP-39 test phrase of 32 zero bytes of entropy ("abandon … art", published in the BIP-39
+// test vectors, not a secret), so its addresses are real addresses of that phrase; everything else (positions,
+// commitments, values, heights, requests) is invented, and no request is sent. It does not follow new heights: no
+// socket is opened for it. Launched with `-UmbraUITestFixtureFollowing` too, it shows a made-up following instead (a
+// socket's record connected, a delay of 5 blocks before a private read, and one coin found 2 heights ago and waiting
+// for it), for the incoming banner's "in N blocks" and the status while following.
+//
+// Its coins are made up, so it cannot build a transfer: the Send sheet's review works, and Send now says why it goes no
+// further. The UI tests of sending use the transfer fixture (`TransferFixture.kt`), whose chain is made up too but
+// whole. Its sync takes 0.3 s, or the seconds `-UmbraUITestFixtureSyncSeconds <s>` gives, so a test can see the sync
+// that opening Send starts and the review waiting for it.
+//
+// Ported from the iOS wallet's App/UmbraWalletApp/Model/FixtureWallet.swift.
+
+package umbra.app
+
+import kotlinx.coroutines.delay
+import umbra.client.Bytes
+import umbra.client.JSONNumber
+import umbra.client.JSONValue
+import umbra.wallet.ChainView
+import umbra.wallet.CoinView
+import umbra.wallet.CostTotals
+import umbra.wallet.DraftedTransfer
+import umbra.wallet.DustView
+import umbra.wallet.FollowingStatus
+import umbra.wallet.HeldBytes
+import umbra.wallet.PhaseCost
+import umbra.wallet.RequestLog
+import umbra.wallet.ScanMeasurement
+import umbra.wallet.SentTransfer
+import umbra.wallet.Scanner
+import umbra.wallet.SocketFrameView
+import umbra.wallet.SocketMessageView
+import umbra.wallet.SocketOutcome
+import umbra.wallet.SocketState
+import umbra.wallet.SocketView
+import umbra.wallet.Storage
+import umbra.wallet.SyncReport
+import umbra.wallet.TableView
+import umbra.wallet.TokenBalance
+import umbra.wallet.WalletAddressesView
+import umbra.wallet.WalletError
+import umbra.wallet.WalletOptions
+import umbra.wallet.WalletView
+import umbra.wallet.addressesView
+import umbra.wallet.currentMilliseconds
+import umbra.wallet.isoString
+import umbra.wallet.keysFromSecret
+import umbra.wallet.preprodGenesis
+import uniffi.ps_client.TransferRequest
+
+class FixtureWallet(private val server: String, private val options: WalletOptions) : OpenWallet {
+    companion object {
+        /** The BIP-39 test phrase of 32 zero bytes of entropy. */
+        val mnemonic: String = List(23) { "abandon" }.joinToString(" ") + " art"
+
+        const val height: Long = 3_652_800
+
+        /** A made-up 32-byte value in hex, the same for the same name. */
+        private fun hex(name: String): String = Bytes.sha256Hex("fixture $name".toByteArray(Charsets.UTF_8))
+
+        private const val usdc = "a5c902be8fff1a0c3f10a926b24c3eaa8a93215535915b5af47d2c6a59febab5"
+        private const val pss = "ccfdc19774aea0e419bc53a6e65e0d13792e858dde64c7383ca4586aebb96975"
+        private const val eth = "087d1d5d35316e7e25a1b069ac302742547d784f46410deb4d20266fd3ea9f1f"
+    }
+
+    private val addresses: WalletAddressesView
+    private val walletId: String
+    private var reports: List<SyncReport> = emptyList()
+
+    /** The last report of kind `first`, and the last incremental sync's, as the live wallet keeps them (the fixture saves nothing). */
+    private val lastFull: SyncReport? get() = reports.lastOrNull { it.kind == "first" }
+    private val lastIncremental: SyncReport? get() = reports.lastOrNull { isIncrementalSync(it) }
+    private var forgotten = false
+    private var measurements: List<ScanMeasurement> = emptyList()
+
+    /** Whether it shows the made-up following (`-UmbraUITestFixtureFollowing`). */
+    private val following = LaunchArguments.contains("-UmbraUITestFixtureFollowing")
+
+    /** Whether the made-up following's coin is due for its private read (`-UmbraUITestFixtureReadDue`): a delay of 0. */
+    private val readDue = LaunchArguments.contains("-UmbraUITestFixtureReadDue")
+
+    init {
+        val keys = keysFromSecret(mnemonic)
+        try {
+            addresses = keys.addressesView(network = options.network)
+            walletId = keys.walletId()
+        } finally {
+            keys.destroy()
+        }
+    }
+
+    private fun coin(position: Long, type: String, value: String, spentAt: Long? = null, pathHeight: Long? = height): CoinView =
+        CoinView(
+            position = position, commitment = hex("commitment $position"), nullifier = hex("nullifier $position"), type = type,
+            nonce = hex("nonce $position"), value = value, spent = spentAt != null, spentHeight = spentAt, spentTransaction = spentAt?.let { 0L },
+            foundAt = height, pathHeight = if (spentAt == null) pathHeight else null, sentIn = null, groupReadFull = true,
+        )
+
+    private val coins: List<CoinView>
+        get() {
+            if (forgotten) return emptyList()
+            return listOf(
+                coin(69_990, usdc, "5000000", spentAt = 3_652_700),
+                coin(70_001, usdc, "12500000"),
+                coin(70_010, usdc, "750000"),
+                coin(70_020, pss, "100000000"),
+                // Its group is not read yet: it is not spendable until a sync reads it.
+                coin(70_030, eth, "10000000000000000", pathHeight = null),
+            )
+        }
+
+    private fun chain(index: Long, steps: Long): ChainView = ChainView(
+        index = index, firstPosition = 20_000 + index, position = 20_000 + index + steps * 1000, steps = steps, status = "checked",
+        nightValue = "1000000000", nightSpentTime = null, initialValue = "25000000000000000000", ctime = "2026-11-30T12:00:00.000Z", seq = steps,
+        nonce = "1234567890", commitment = "9876543210", backingNight = hex("night $index"), value = "25000000000000000000",
+        perSecond = "9645061728395", commitmentPathHeight = height, generationPathHeight = height, sentIn = null,
+    )
+
+    private val report: SyncReport
+        get() {
+            val phases = ArrayList<PhaseCost>()
+            fun phase(name: String, requests: Int, calls: Int, up: Long, down: Long, ms: Double, note: String) {
+                phases.add(PhaseCost(phase = name, requests = requests, calls = calls, bytesUp = up, bytesDown = down, ms = ms, networkMs = ms / 2, note = note))
+            }
+            phase("height", requests = 1, calls = 0, up = 0, down = 0, ms = 1.0, note = "the server at $height: every file is read as of height $height")
+            phase("shielded · files", requests = 2, calls = 0, up = 0, down = 3_170_000, ms = 20.0, note = "76,098 entries")
+            phase("shielded · scan", requests = 0, calls = 0, up = 0, down = 0, ms = 1_238.0, note = "5 candidates")
+            phase("shielded · manifest", requests = 1, calls = 0, up = 0, down = 2_400, ms = 6.0, note = "height $height")
+            phase("shielded · read coins", requests = 1, calls = 1, up = 482_736, down = 45_600, ms = 97.0, note = "5 coins settled")
+            phase("dust · walk", requests = 0, calls = 0, up = 0, down = 0, ms = 8.0, note = "2 chains")
+            phase("parameters", requests = 1, calls = 0, up = 0, down = 700, ms = 1.0, note = "shieldedRootTtl 1209600 s")
+            val requests = listOf(
+                RequestLog(phase = "height", method = "GET", path = "shielded/file/commitments", status = 416, bytesUp = 0, bytesDown = 0, ms = 1.0),
+                RequestLog(phase = "shielded · files", method = "GET", path = "shielded/$height/file/commitments", status = 206, bytesUp = 0,
+                    bytesDown = 2_740_000, ms = 9.0),
+                RequestLog(phase = "shielded · files", method = "GET", path = "shielded/$height/file/nullifiers", status = 206, bytesUp = 0,
+                    bytesDown = 430_000, ms = 4.0),
+                RequestLog(phase = "shielded · manifest", method = "GET", path = "shielded/$height/manifest", status = 200, bytesUp = 0, bytesDown = 2_400,
+                    ms = 3.0),
+                RequestLog(phase = "shielded · read coins", method = "POST", path = "shielded/$height/query/commitments?counts=8", status = 200,
+                    bytesUp = 482_736, bytesDown = 45_600, ms = 40.0),
+                RequestLog(phase = "parameters", method = "GET", path = "chain/parameters", status = 200, bytesUp = 0, bytesDown = 700, ms = 1.0),
+            )
+            val totals = phases.fold(CostTotals()) { t, p ->
+                t.copy(
+                    requests = t.requests + p.requests, calls = t.calls + p.calls, bytesUp = t.bytesUp + p.bytesUp, bytesDown = t.bytesDown + p.bytesDown,
+                    ms = t.ms + p.ms, networkMs = t.networkMs + p.networkMs,
+                )
+            }
+            return SyncReport(
+                startedAt = isoString(milliseconds = currentMilliseconds()), kind = if (reports.isEmpty() || forgotten) "first" else "incremental",
+                scanner = "cpu (fixture)", phases = phases.toList(), totals = totals, requests = requests, shielded = null, dust = null,
+                log = listOf("Fixture wallet of the UI tests: these figures are made up, and no request was sent."), error = null,
+            )
+        }
+
+    override fun currentState(version: Int, scanSetup: String?): WalletState {
+        val coins = this.coins
+        val balances = ArrayList<TokenBalance>()
+        for (c in coins.filter { !it.spent }) {
+            val i = balances.indexOfFirst { it.type == c.type }
+            if (i >= 0) balances[i] = TokenBalance(type = c.type, value = addDecimal(balances[i].value, c.value)) else balances.add(TokenBalance(c.type, c.value))
+        }
+        val synced = reports.isNotEmpty() && !forgotten
+        val dust = DustView(
+            height = if (synced) height else null, blockTime = "2026-12-01T00:00:00Z", eraFirstHeight = 3_400_000,
+            chains = if (synced) listOf(chain(1051, steps = 0), chain(1052, steps = 42)) else emptyList(),
+            balance = if (synced) "50000000000000000000" else "0", at = isoString(milliseconds = currentMilliseconds()), pending = 0,
+        )
+        val parameters = JSONValue.`object`(
+            listOf(
+                "height" to JSONValue.string(height.toString()), "globalTtl" to JSONValue.string("1209600"),
+                "shieldedRootTtl" to JSONValue.string("1209600"),
+                "dust" to JSONValue.`object`(
+                    listOf(
+                        "nightDustRatio" to JSONValue.string("5000000000"), "generationDecayRate" to JSONValue.string("8267"),
+                        "dustGracePeriodSeconds" to JSONValue.string("10800"),
+                    ),
+                ),
+                "feePrices" to JSONValue.`object`(
+                    listOf("overallPrice" to JSONValue.number(JSONNumber(10)), "readFactor" to JSONValue.number(JSONNumber(0.5))),
+                ),
+            ),
+        )
+        val view = WalletView(
+            walletId = walletId, server = server, network = options.network, addresses = addresses, genesis = preprodGenesis,
+            shieldedHeight = if (synced) height else null, shieldedBlockTime = "2026-12-01T00:00:00Z", entries = if (synced) 76_098 else 0,
+            coins = if (synced) coins else emptyList(), balances = if (synced) balances.toList() else emptyList(), pending = 0, dust = dust,
+            parameters = if (synced) parameters else null, prover = options.prover, node = options.node, feeReady = synced,
+            tables = if (synced) {
+                listOf(
+                    TableView(module = "mod-shielded", name = "commitments", records = 76_098, tables = 1, rows = 8192, cols = 2048, requestBytes = 77_860,
+                        answerBytes = 5_700),
+                    TableView(module = "mod-dust", name = "paths", records = 199_977, tables = 2, rows = 10_240, cols = 2048, requestBytes = 92_196,
+                        answerBytes = 5_700),
+                )
+            } else {
+                emptyList()
+            },
+            held = listOf(
+                HeldBytes("shielded: commitments file", if (synced) 2_739_528 else 0),
+                HeldBytes("dust: spend file", if (synced) 1_974_647 else 0),
+            ),
+            padding = options.sync.padding.rawValue,
+        )
+        if (!following || !synced) {
+            return WalletState(
+                view = view, reports = reports, lastFull = lastFull, lastIncremental = lastIncremental, lastUpdate = null, synced = synced,
+                scanner = "cpu (fixture)", scanSetup = null, scanMeasurements = measurements, version = version,
+            )
+        }
+        return WalletState(
+            view = followingView(view), reports = reports, lastFull = lastFull, lastIncremental = lastIncremental, lastUpdate = null,
+            synced = synced, scanner = "cpu (fixture)", scanSetup = null, scanMeasurements = measurements, version = version,
+        )
+    }
+
+    /**
+     * The view with a made-up following: connected, a delay of 5 blocks, and one coin found in a height's entries 2
+     * heights ago, read privately in 3 blocks.
+     */
+    private fun followingView(v: WalletView): WalletView {
+        val at = isoString(milliseconds = currentMilliseconds())
+        fun message(topic: String, height: Long, entries: List<Pair<String, Long>>, outcome: SocketOutcome) =
+            SocketMessageView(topic = topic, height = height, entries = entries, outcome = outcome)
+        val h = height
+        val log = listOf(
+            SocketFrameView(at = at, type = "subscribed", bytes = 101, height = null, messages = emptyList()),
+            SocketFrameView(
+                at = at, type = "height", bytes = 446, height = h + 1,
+                messages = listOf(
+                    message("shielded.generations", h + 1, listOf("commitments" to 72L, "nullifiers" to 0L), SocketOutcome.applied),
+                    message("dust.generations", h + 1, listOf("first-coins" to 0L, "first-coins-changes" to 0L, "spends" to 0L), SocketOutcome.applied),
+                ),
+            ),
+            SocketFrameView(
+                at = at, type = "height", bytes = 360, height = h + 2,
+                messages = listOf(
+                    message("shielded.generations", h + 2, listOf("commitments" to 36L, "nullifiers" to 7L), SocketOutcome.applied),
+                    message("dust.generations", h + 2, listOf("first-coins" to 0L, "first-coins-changes" to 0L, "spends" to 0L), SocketOutcome.applied),
+                ),
+            ),
+        )
+        val socket = SocketView(
+            url = "ws://127.0.0.1:10540", state = SocketState.connected, since = at, topics = listOf("shielded.generations", "dust.generations"),
+            frames = 2, bytes = 907, gaps = 0, shieldedHeight = h + 2, dustHeight = h + 2, inStep = true, tailReads = 0, steps = 0, log = log,
+            lastFrame = "{\"type\":\"height\",\"height\":\"${h + 3}\",\"messages\":[…]} (made up)",
+        )
+        return v.copy(
+            entries = v.entries + 3, pending = 1,
+            following = FollowingStatus(connected = true, inStep = true, shieldedHeight = h + 2, dustHeight = h + 2, frames = 2, gaps = 0),
+            socket = socket, readDelay = if (readDue) 0 else 5, readIn = if (readDue) 0 else 3,
+        )
+    }
+
+    /** How long a sync takes, in milliseconds: 300, or the seconds `-UmbraUITestFixtureSyncSeconds <s>` gives. */
+    private val syncMilliseconds: Long
+        get() {
+            val s = LaunchArguments.value("-UmbraUITestFixtureSyncSeconds")?.toDoubleOrNull()
+            return if (s != null && s >= 0) (s * 1000).toLong() else 300
+        }
+
+    override suspend fun syncNow(progress: ((List<PhaseCost>) -> Unit)?): SyncReport {
+        delay(syncMilliseconds)
+        // A full sync after its data was dropped, as the live wallet's.
+        val r = report
+        forgotten = false
+        reports = reports + r
+        progress?.invoke(r.phases)
+        return r
+    }
+
+    /** Nothing is read: the fixture sends no request. */
+    override suspend fun updateFiles() {}
+
+    override suspend fun readSpends(): SyncReport {
+        val r = report
+        reports = reports + r
+        return r
+    }
+
+    override suspend fun timeScan() {
+        measurements = listOf(ScanMeasurement(scanner = "cpu (fixture)", entries = 75_000, ms = 1_200.0, microsecondsPerEntry = 16.0, matches = 0))
+    }
+
+    override fun forgetData() {
+        forgotten = true
+    }
+
+    override fun moved(server: String, options: WalletOptions, storage: Storage, scanner: Scanner): OpenWallet {
+        val moved = FixtureWallet(server = server, options = options)
+        moved.reports = reports
+        return moved
+    }
+
+    override val syncedAt: Long? get() = if (reports.isEmpty()) null else currentMilliseconds()
+
+    override val hasParameters: Boolean get() = true
+
+    override fun transferNow(): Long = currentMilliseconds()
+
+    override fun draft(request: TransferRequest, now: ULong): DraftedTransfer =
+        throw WalletError("this fixture wallet's coins are made up, with no paths to a root: it cannot build a transfer")
+
+    override fun markSent(hash: String?, positions: List<Long>, chain: Long?) {}
+
+    override fun record(transfer: SentTransfer) {}
+}

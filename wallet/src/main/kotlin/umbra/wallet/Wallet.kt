@@ -1,0 +1,1105 @@
+// The wallet: its keys, its shielded and Dust halves, a sync of both against one server, what each sync cost, the
+// following of new heights (`Follow.kt`), the transfers it sent (`send/SentTransfer.kt`), and the view the screens
+// draw. Ported from the web wallet's `src/wallet.ts`; a transfer's steps are in `send/`.
+//
+// The last full sync's report and the last incremental sync's are saved beside the wallet's state
+// (`<prefix>/reports.json`, `SavedReports`) when a sync of that kind ends, and read when the wallet is opened, so the
+// screens show them at the next launch; a file of another format, or one that cannot be read, is taken as none.
+//
+// A sync and an incremental update run one path (`run`): every file of both halves read as of one target height T (the
+// height of a topic message, else the server's, asked first), the scans, then the private read at T (the manifest of T,
+// the masks, the calls) for a sync, or for an update once what was found is due; T is stored with the files. No update
+// reads the latest manifest. The shielded and the Dust halves run at the same time (each reads its files' tails at the
+// same time too). A half whose pass fails is left as it was before that pass: what it holds in memory goes back, and its
+// storage goes back byte for byte (`SyncJournal`), so the reason is in the report and its next update starts from the
+// same counts; the other half's result stands, its summary in the report. (The web wallet keeps in memory, unsaved, what
+// a failed sync had read.)
+//
+// A sync or an update whose coroutine is cancelled (the app's Logout) stops at its next request (the transport ends a
+// request under way when its coroutine is cancelled), its next wait (the wait before a read refused `409 height-ahead`
+// is asked again, the wait of a server not ready), or the end of the scan's piece under way; each half it interrupted
+// goes back to what it held before that pass, as for a failure, and no report is kept or saved. A sync then throws
+// `CancellationException`; an update returns what it did.
+// Ported from the iOS wallet's Sources/UmbraWallet/Wallet.swift.
+
+package umbra.wallet
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import uniffi.ps_client.WalletKeys
+import umbra.client.Bytes
+import umbra.client.JSONValue
+import umbra.client.SyncModule
+import umbra.client.commitmentEntryBytes
+import umbra.client.firstCoinRecordParts
+import umbra.client.groupSize
+import java.math.BigInteger
+import java.time.LocalDateTime
+import java.time.OffsetDateTime
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
+
+/** How a wallet is opened. Swift's `var`s: change one with `copy(…)`. */
+data class WalletOptions(
+    /** The network of the wallet's addresses: `preprod` by default. */
+    val network: String = "preprod",
+    /**
+     * Whether to sync Dust: a wallet opened from a mnemonic does by default; one opened from a Zswap seed has no Dust
+     * key and never does.
+     */
+    val dust: Boolean = true,
+    val sync: SyncOptions = SyncOptions(),
+    /** The step back for a first sync with a start date; null: drawn afresh, from 0 to 30 days. */
+    val stepBackDays: Long? = null,
+    /** The proof server and the node a transfer would use (not used before sending is built). */
+    val prover: String? = null,
+    val node: String? = null,
+    /**
+     * The delay, in blocks, between finding something of the wallet's in the files (by a topic message or by range
+     * reads) and reading it privately in an update; 0 (the default) reads it at once.
+     */
+    val readDelay: Long = 0,
+)
+
+/** What one sync did and cost. */
+@Serializable
+data class SyncReport(
+    val startedAt: String,
+    /**
+     * The sync's own time, from its start to its end, in milliseconds: its phases' times add up to more when the two
+     * halves run at once. Null in a report of a build before it.
+     */
+    val wallMs: Double? = null,
+    val kind: String,
+    val scanner: String,
+    val phases: List<PhaseCost>,
+    val totals: CostTotals,
+    /** Every request sent, in order: what the server received. */
+    val requests: List<RequestLog>,
+    val shielded: ShieldedSummary? = null,
+    val dust: DustSummary? = null,
+    val log: List<String>,
+    val error: String? = null,
+)
+
+/** One timing of the scan on this device. */
+data class ScanMeasurement(val scanner: String, val entries: Long, val ms: Double, val microsecondsPerEntry: Double, val matches: Long)
+
+/** How many sync reports a wallet keeps, the last ones. */
+internal const val syncReportsKept = 60
+
+/**
+ * What a wallet saves of its reports, beside its state: the last full sync's and the last incremental sync's. Nothing
+ * secret: what each phase and request cost, the summaries' counts and heights, the log's lines.
+ */
+@Serializable
+internal data class SavedReports(
+    val format: Int = currentFormat,
+    val full: SyncReport? = null,
+    val incremental: SyncReport? = null,
+) {
+    companion object {
+        /** The layout of this file; a file of another is not read. */
+        const val currentFormat = 1
+    }
+}
+
+/** The JSON of the saved reports: a null value left out, every other value written, an unknown key ignored. */
+private val reportsJson = Json {
+    encodeDefaults = true
+    explicitNulls = false
+    ignoreUnknownKeys = true
+}
+
+/** A sync's log lines, gathered from its tasks. */
+internal class LogLines {
+    private val lock = ReentrantLock()
+    private val lines = ArrayList<String>()
+
+    fun add(line: String) {
+        lock.withLock { lines.add(line) }
+    }
+
+    val all: List<String> get() = lock.withLock { lines.toList() }
+}
+
+/** The height the topic's files are at, per half (Swift's named tuple). */
+data class FilesAt(val shielded: Long? = null, val dust: Long? = null)
+
+/** What an update did: the entries each half's files gained, and whether the private read ran (Swift's named tuple). */
+data class UpdateOutcome(val shielded: Long, val dust: Long, val privateRead: Boolean)
+
+/** One token's unspent balance, in base units (Swift's named tuple). */
+data class TokenBalance(val type: String, val value: String)
+
+/** What the wallet holds of one kind, in bytes (Swift's named tuple). */
+data class HeldBytes(val what: String, val bytes: Long)
+
+class Wallet private constructor(
+    val server: String,
+    val keys: WalletKeys,
+    options: WalletOptions,
+    storage: Storage,
+    private val transport: HTTPTransport,
+    val scanner: Scanner,
+    private val prefix: String,
+) {
+    val network: String = options.network
+    val options: SyncOptions
+    var reports: List<SyncReport> = emptyList()
+        private set
+
+    /**
+     * The last full sync's report (kind `first`: the wallet's first sync, or the first after its data was dropped),
+     * kept apart from the 60 in `reports`, which a wallet that syncs at every height fills with incremental syncs
+     * within minutes. Saved with the last incremental sync's when a sync ends, and read when the wallet is opened (the
+     * 60 are kept in memory only).
+     */
+    var lastFullSync: SyncReport? = null
+        private set
+
+    /** The last incremental sync's report (not a read of where coins were spent), saved with the last full sync's. */
+    var lastIncrementalSync: SyncReport? = null
+        private set
+
+    /** The core's ledger parameters, read at each sync (not stored: a transfer after a relaunch syncs first). */
+    var parameters: JSONValue? = null
+        private set
+
+    /** When the last sync that passed ended, milliseconds since 1970 (the web wallet's `#syncedAt`); null before one. */
+    var syncedAt: Long? = null
+        internal set
+
+    /** The transfers this wallet sent, oldest first, kept with its data (`SentTransfer`). */
+    var transfers: List<SentTransfer> = emptyList()
+        internal set
+    val prover: String? = options.prover
+    val node: String? = options.node
+
+    /** The delay, in blocks, before an update reads privately what it found (`WalletOptions.readDelay`). */
+    val readDelay: Long = maxOf(0L, options.readDelay)
+    private val journal: SyncJournal = SyncJournal(base = storage)
+    private val stateFile: WalletStateFile
+    val shielded: ShieldedWallet
+
+    /** Null for a wallet with no Dust key, or opened with `dust` off. */
+    val dust: DustWallet?
+    private val syncLock = ReentrantLock()
+    private var syncing: CompletableDeferred<SyncReport>? = null
+
+    /** The following of new heights, while it runs; its owner drives it (`Follow`). */
+    var following: Follow? = null
+        private set
+
+    /**
+     * The height the topic's files are at, per half, when the wallet is in step: after a sync or an update (the target
+     * height every file was read as of), and after each message applied; null after a gap, an unreadable frame, a
+     * reconnect. A topic's message applies only when its height is the next one. Kept here, not in the follower, so a
+     * new following (after the background, Stop and Resync) goes on from it.
+     */
+    var filesAt: FilesAt = FilesAt()
+        internal set
+
+    /** The last socket's record, kept after a stop. */
+    private var stoppedSocket: SocketView? = null
+
+    init {
+        // One step back for every file of both modules, drawn afresh for a first sync and never stored.
+        this.options = options.sync.copy(stepBackDays = options.stepBackDays ?: (if (options.sync.startDate == null) 0 else drawStepBack()))
+        stateFile = WalletStateFile(storage = journal, key = "$prefix/wallet.json")
+        shielded = ShieldedWallet(storage = journal, prefix = "$prefix/shielded", stateFile = stateFile)
+        dust = if (keys.hasDust() && options.dust) DustWallet(storage = journal, prefix = "$prefix/dust", stateFile = stateFile) else null
+    }
+
+    companion object {
+        /** Opens the wallet of a mnemonic (or a Zswap seed in hex) against a server, with what an earlier session stored. */
+        fun open(
+            server: String,
+            secret: String,
+            options: WalletOptions = WalletOptions(),
+            storage: Storage = MemoryStorage(),
+            transport: HTTPTransport = OkHttpTransport(),
+            scanner: Scanner = CoreScanner(),
+        ): Wallet {
+            val keys = keysFromSecret(secret)
+            try {
+                return withKeys(server = server, keys = keys, options = options, storage = storage, transport = transport, scanner = scanner)
+            } catch (e: Throwable) {
+                // The keys are this call's own: released now, not when the collector runs (Swift's ARC releases them at once).
+                keys.close()
+                throw e
+            }
+        }
+
+        /**
+         * The wallet of keys already derived, against a server: how an open wallet moves to another server or other options
+         * without its mnemonic being typed again.
+         */
+        fun withKeys(
+            server: String,
+            keys: WalletKeys,
+            options: WalletOptions = WalletOptions(),
+            storage: Storage = MemoryStorage(),
+            transport: HTTPTransport = OkHttpTransport(),
+            scanner: Scanner = CoreScanner(),
+        ): Wallet {
+            val base = server.trimEnd('/')
+            val prefix = "wallet/${keys.walletId()}/${Bytes.sha256Hex(base.toByteArray(Charsets.UTF_8)).take(12)}"
+            val wallet = Wallet(server = base, keys = keys, options = options, storage = storage, transport = transport, scanner = scanner, prefix = prefix)
+            wallet.shielded.load()
+            wallet.dust?.load()
+            wallet.loadReports()
+            wallet.transfers = loadTransfers(wallet.shielded.storage, prefix = prefix)
+            return wallet
+        }
+
+        /**
+         * Deletes everything `storage` holds for the wallet `walletId`, whatever server it was synced from: every key under
+         * `wallet/<wallet identifier>/`, and in a store of files the folder that held them. For a wallet no one has open
+         * (the app's Logout closes it first).
+         */
+        fun deleteStored(walletId: String, storage: Storage) {
+            val folder = "wallet/$walletId"
+            checkStorageKey(folder)
+            for (key in storage.keys("$folder/")) storage.delete(key)
+            if (storage is FileStorage) storage.deleteFolder(folder)
+        }
+
+        /**
+         * The most times one sync or update moves to a newer target height, when the one it reads at is no longer served,
+         * before it ends with that refusal as its error (the next update or sync takes a target of its own). The
+         * specification sets no bound; the web wallet keeps the same one.
+         */
+        const val targetMoves = 5
+    }
+
+    /** Where this wallet's data is stored: `wallet/<wallet identifier>/<first 12 hex digits of the server's SHA-256>`. */
+    val storagePrefix: String get() = prefix
+
+    /** Whether an earlier session left a synced state. */
+    val synced: Boolean get() = shielded.state.manifest != null
+
+    private fun context(module: SyncModule, meter: Meter, log: LogLines, waitsBeyondCommitted: Boolean = true): SyncContext =
+        SyncContext(
+            client = ModuleClient(
+                base = server, module = module, transport = transport, meter = meter, heightAheadWait = options.heightAheadSeconds,
+                waitsBeyondCommitted = waitsBeyondCommitted, onWait = { log.add(it) },
+            ),
+            meter = meter, keys = keys, options = options, scanner = scanner, now = ::monotonicMilliseconds, log = { log.add(it) },
+        )
+
+    /**
+     * One sync of both modules. A sync already running is joined, not doubled. `progress`, when given, is handed the
+     * phases so far every quarter of a second while the sync runs, and once at its end (the screens show the phase
+     * in progress); a caller that joins a running sync is not. A wallet that follows new heights is synced by the owner
+     * of its `following`, which tells the follower of it: `syncStarted()` before, `synced()` or `syncFailed()` after.
+     * The caller's coroutine cancelled, the sync stops (see the file's description) and throws `CancellationException`,
+     * with no report kept; a sync's failure is in its report, never thrown.
+     */
+    suspend fun sync(progress: ((List<PhaseCost>) -> Unit)? = null): SyncReport {
+        val mine = CompletableDeferred<SyncReport>()
+        val running = syncLock.withLock { syncing ?: mine.also { syncing = it } }
+        if (running !== mine) return running.await()
+        try {
+            val report = withContext(Dispatchers.IO) { runSync(progress) }
+            mine.complete(report)
+            return report
+        } catch (error: Throwable) {
+            mine.completeExceptionally(error)
+            throw error
+        } finally {
+            syncLock.withLock { if (syncing === mine) syncing = null }
+        }
+    }
+
+    /**
+     * Runs `body` so that, if it throws, both halves and the state file are as they were before it, in memory and in
+     * storage. Returns the error's description, or null. Cancelled, it puts everything back and throws the cancellation.
+     */
+    private suspend fun keepingStateOnFailure(body: suspend () -> Unit): String? {
+        val shieldedBefore = shielded.snapshot()
+        val dustBefore = dust?.snapshot()
+        val recordBefore = stateFile.record
+        journal.begin()
+        try {
+            body()
+            journal.commit()
+            return null
+        } catch (error: Throwable) {
+            var description = describeError(error)
+            shielded.restore(shieldedBefore)
+            if (dustBefore != null) dust?.restore(dustBefore)
+            try {
+                journal.rollback()
+            } catch (undo: Exception) {
+                description += "; and storage could not be put back: ${describeError(undo)}"
+            }
+            stateFile.restore(recordBefore)
+            if (error is CancellationException) throw error
+            return description
+        }
+    }
+
+    private suspend fun runSync(progress: ((List<PhaseCost>) -> Unit)?): SyncReport {
+        val meter = Meter()
+        val log = LogLines()
+        val startedAt = isoNow()
+        val started = monotonicMilliseconds()
+        val kind = if (synced) "incremental" else "first"
+        val done = coroutineScope {
+            val ticker = progress?.let { tell ->
+                launch {
+                    while (isActive) {
+                        tell(meter.phases)
+                        delay(250)
+                    }
+                }
+            }
+            try {
+                run(meter, log, sync = true, readFiles = true, given = null)
+            } finally {
+                ticker?.cancel()
+                progress?.invoke(meter.phases)
+            }
+        }
+        // Cancelled: each half it interrupted went back; no report.
+        currentCoroutineContext().ensureActive()
+        val report = SyncReport(
+            startedAt = startedAt, wallMs = monotonicMilliseconds() - started, kind = kind, scanner = scanner.name, phases = meter.phases,
+            totals = meter.totals(), requests = meter.requests, shielded = done.shielded, dust = done.dust, log = log.all,
+            error = if (done.errors.isEmpty()) null else done.errors.joinToString("; "),
+        )
+        keep(report)
+        return report
+    }
+
+    /** The halves, as a run names them. */
+    private enum class Half { shielded, dust }
+
+    /** What one half did in a pass: passed, its target height gone, or failed. */
+    private sealed class HalfResult<out T> {
+        class passed<T>(val value: T) : HalfResult<T>()
+
+        class gone(val refusal: TargetGone) : HalfResult<Nothing>()
+
+        class failed(val error: Throwable) : HalfResult<Nothing>()
+    }
+
+    /**
+     * What a run did: each half's summary of its private read, the entries the files gained, whether a private read
+     * ran, and the errors.
+     */
+    private class RunOutcome {
+        var shielded: ShieldedSummary? = null
+        var dust: DustSummary? = null
+        var gainedShielded = 0L
+        var gainedDust = 0L
+        var privateRead = false
+        val errors = ArrayList<String>()
+    }
+
+    /**
+     * The target height T of a sync or an update that no topic message gave one: the server's height now (the
+     * `X-Umbra-Height` of a first answer, `ModuleClient.serverHeight`), never below a height the wallet holds its files
+     * at (a server behind that is answered `409 height-ahead` and waited for). Not the heights the topic's frames named
+     * (`heightSeen`): a frame may name a height no server reached.
+     */
+    private suspend fun targetHeight(meter: Meter): Long = meter.phase("height") { note ->
+        val served = ModuleClient(base = server, module = SyncModule.shielded, transport = transport, meter = meter).serverHeight("commitments")
+        val target = maxOf(served, shielded.filesHeight ?: 0, dust?.filesHeight ?: 0)
+        note("the server at $served: every file is read as of height $target")
+        target
+    }
+
+    /**
+     * The one path of a sync and an update (specification FR-012, FR-013, FR-018, FR-020), for both halves at the same
+     * time: every file of both read as of one target height T (`given`, a topic message's, else the server's), then,
+     * for a sync or once what was found is due after the wallet's delay, the private read at T: the manifest of T, the
+     * masks that changed and the calls, padded as always. When T is no longer served (it left the window, or a file's
+     * bytes of T are gone), both halves read every file again as of a newer T, at most `targetMoves` times; a half's
+     * private read is made once a run. A half that fails goes back to what it held before the pass that failed, in
+     * memory and in storage; the other's result stands. `readFiles` false: a topic message in step brought the files
+     * to `given` (a half at another height reads its own). Throws nothing: a cancellation ends it as an error, and
+     * `runSync` and `update` look at the coroutine's cancellation after it.
+     */
+    private suspend fun run(meter: Meter, log: LogLines, sync: Boolean, readFiles: Boolean, given: Long?): RunOutcome {
+        val out = RunOutcome()
+        fun label(half: Half): String =
+            if (sync) (if (half == Half.shielded) "shielded sync" else "Dust sync") else (if (half == Half.shielded) "shielded" else "Dust")
+        var target: Long
+        try {
+            target = given ?: targetHeight(meter)
+        } catch (error: Exception) {
+            // A cancellation too: the caller looks at it.
+            out.errors.add("the server's height: ${describeError(error)}")
+            return out
+        }
+        val alive = if (dust == null) mutableSetOf(Half.shielded) else mutableSetOf(Half.shielded, Half.dust)
+        val privateDone = mutableSetOf<Half>()
+        val mismatched = mutableSetOf<Half>()
+        var tails = readFiles
+        var moves = 0
+        // A missed message's height is not waited for beyond the server's committed height: a frame may name a height no
+        // server reached, or one of another server behind the same address. The server's own height is then taken.
+        var waits = !(readFiles && given != null)
+        // The entries each half scanned and the candidates it found in the run, its passes added up: its summary's.
+        var scannedShielded = 0L
+        var foundShielded = 0L
+        var foundDust = 0L
+        fun fail(half: Half, error: Throwable) {
+            alive.remove(half)
+            out.errors.add("${label(half)}: ${describeError(error)}")
+            if (error is ManifestMismatch) mismatched.add(half)
+        }
+
+        /**
+         * A newer T after a refusal: the latest height a refusal named, else the server's now; returns false when the
+         * run moved as often as it may (each half whose target was gone then fails with it).
+         */
+        suspend fun move(gone: Map<Half, TargetGone>): Boolean {
+            if (moves >= targetMoves) {
+                for ((half, refusal) in gone) fail(half, WalletError("${refusal.message}; the target height moved $moves times"))
+                return false
+            }
+            moves += 1
+            val latest = gone.values.mapNotNull { it.latest }.maxOrNull() ?: 0
+            try {
+                val ahead = gone.values.firstOrNull { it.ahead }
+                val served = ahead?.latest
+                if (ahead != null && served != null) {
+                    // T was a message's, above the server's committed height: the server's own, the files never moved
+                    // back below their height.
+                    target = maxOf(served, shielded.filesHeight ?: 0, dust?.filesHeight ?: 0)
+                    waits = true
+                } else {
+                    target = maxOf(target + 1, if (latest > 0) latest else targetHeight(meter))
+                }
+            } catch (error: Exception) {
+                // A cancellation too: the caller looks at it.
+                for (half in gone.keys) fail(half, error)
+                return false
+            }
+            tails = true
+            log.add("${gone.values.joinToString("; ") { it.message }}: every file read again as of height $target")
+            return true
+        }
+        while (alive.isNotEmpty() && currentCoroutineContext().isActive) {
+            // (1) and (2): every file's missing bytes as of T, the scans, the spends and changes they show.
+            val how = UpdateHow(target = target, tails = tails, privateRead = false, readsChain = !sync)
+            val (s, d) = pass(meter, log, runShielded = alive.contains(Half.shielded), runDust = alive.contains(Half.dust), how = how, waitsBeyondCommitted = waits)
+            val gone = LinkedHashMap<Half, TargetGone>()
+            when (s) {
+                is HalfResult.passed -> {
+                    out.gainedShielded += s.value.gained
+                    scannedShielded += s.value.scanned
+                    foundShielded += s.value.found
+                }
+                is HalfResult.gone -> gone[Half.shielded] = s.refusal
+                is HalfResult.failed -> fail(Half.shielded, s.error)
+                null -> {}
+            }
+            when (d) {
+                is HalfResult.passed -> {
+                    out.gainedDust += d.value.gained
+                    foundDust += d.value.found
+                }
+                is HalfResult.gone -> gone[Half.dust] = d.refusal
+                is HalfResult.failed -> fail(Half.dust, d.error)
+                null -> {}
+            }
+            see(target)
+            if (gone.isNotEmpty()) {
+                if (move(gone)) continue
+                break
+            }
+            noteChainsToCheck()
+            // (3) and (4): the private read at T, for a sync, or once what was found is due; each half's once a run.
+            val due = sync || privateReadDue()
+            val wants = if (due) alive - privateDone else emptySet()
+            if (wants.isEmpty() || !currentCoroutineContext().isActive) break
+            if (!sync && !out.privateRead) {
+                log.add(
+                    "found at height ${pendingSince?.toString() ?: "-"}, the delay of $readDelay block${if (readDelay == 1L) "" else "s"} passed: " +
+                        "read privately, as a sync",
+                )
+            }
+            out.privateRead = true
+            val read = UpdateHow(target = target, tails = false, privateRead = true)
+            val (ps, pd) = pass(meter, log, runShielded = wants.contains(Half.shielded), runDust = wants.contains(Half.dust), how = read)
+            when (ps) {
+                is HalfResult.passed -> {
+                    privateDone.add(Half.shielded)
+                    scannedShielded += ps.value.scanned
+                    foundShielded += ps.value.found
+                    out.shielded = ps.value.summary?.over(entries = scannedShielded, candidates = foundShielded)
+                }
+                is HalfResult.gone -> gone[Half.shielded] = ps.refusal
+                is HalfResult.failed -> fail(Half.shielded, ps.error)
+                null -> {}
+            }
+            when (pd) {
+                is HalfResult.passed -> {
+                    privateDone.add(Half.dust)
+                    foundDust += pd.value.found
+                    out.dust = pd.value.summary?.over(candidates = foundDust)
+                }
+                is HalfResult.gone -> gone[Half.dust] = pd.refusal
+                is HalfResult.failed -> fail(Half.dust, pd.error)
+                null -> {}
+            }
+            if (gone.isNotEmpty() && move(gone)) continue
+            break
+        }
+        // Each half's files are at the height its last pass that passed left them at (T for a half that read them as of
+        // T; the one before for a half that failed and went back): the topic's next message is the one after it. A half
+        // whose topic bytes did not hash to the manifest of T is at no known height: the next update reads its tails.
+        if (mismatched.contains(Half.shielded)) shielded.state = shielded.state.copy(filesHeight = null)
+        val d = dust
+        if (mismatched.contains(Half.dust) && d != null) d.state = d.state.copy(filesHeight = null)
+        filesAt = filesAt.copy(shielded = shielded.state.filesHeight)
+        if (d != null) filesAt = filesAt.copy(dust = d.state.filesHeight)
+        // The ledger parameters, read with every private read that passed in part: how long a path stays valid, and the
+        // fee prices. Not once the run is cancelled; cancelled during the read, the run ends as it would have.
+        if (privateDone.isNotEmpty() && currentCoroutineContext().isActive) {
+            try {
+                meter.phase("parameters") { note ->
+                    try {
+                        val read = ModuleClient(base = server, module = SyncModule.shielded, transport = transport, meter = meter).parameters()
+                        parameters = read
+                        note("shieldedRootTtl ${read["shieldedRootTtl"]?.let { jsString(it) } ?: "undefined"} s")
+                    } catch (error: Exception) {
+                        note("not read: ${errorMessage(error)}")
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                // The caller looks at the cancellation.
+            }
+        }
+        // The transfers sent (plan 00068), as the web wallet's `#run` does: after a run that passed and read privately, a
+        // coin seen spent, or a transfer the chain can no longer take, frees its marks. A sync dates what the wallet holds
+        // (`syncedAt`): a transfer's review syncs first when that is older than 3 minutes.
+        if (out.errors.isEmpty() && privateDone.isNotEmpty()) {
+            if (sync) syncedAt = currentMilliseconds()
+            try {
+                settleSent()
+            } catch (error: Exception) {
+                log.add("The transfers sent could not be settled: ${errorMessage(error)}")
+            }
+        }
+        see(meter.serverHeight)
+        return out
+    }
+
+    /**
+     * One pass of both halves at once on `meter` (`UpdateHow`): what each did. A half that failed, or whose target
+     * height is gone, goes back to what it held before the pass, in memory and in storage (`SyncJournal`); the other's
+     * result stands. Both failing: storage goes back whole. A cancellation stops both halves, which go back as for a
+     * failure; it is not thrown here (the run looks at it).
+     */
+    private suspend fun pass(
+        meter: Meter,
+        log: LogLines,
+        runShielded: Boolean,
+        runDust: Boolean,
+        how: UpdateHow,
+        waitsBeyondCommitted: Boolean = true,
+    ): Pair<HalfResult<ModuleUpdate<ShieldedSummary>>?, HalfResult<ModuleUpdate<DustSummary>>?> {
+        val shieldedBefore = shielded.snapshot()
+        val dust = this.dust
+        val dustBefore = dust?.snapshot()
+        val recordBefore = stateFile.record
+        val shieldedContext = context(SyncModule.shielded, meter, log, waitsBeyondCommitted = waitsBeyondCommitted)
+        val dustContext = context(SyncModule.dust, meter, log, waitsBeyondCommitted = waitsBeyondCommitted)
+        val dustHalf = if (runDust) dust else null
+        journal.begin()
+        var s: Result<ModuleUpdate<ShieldedSummary>>? = null
+        var d: Result<ModuleUpdate<DustSummary>>? = null
+        try {
+            coroutineScope {
+                val jobs = listOfNotNull(
+                    if (runShielded) launch { s = outcome { updateShielded(shieldedContext, shielded, how) } } else null,
+                    if (dustHalf != null) launch { d = outcome { updateDust(dustContext, dustHalf, how) } } else null,
+                )
+                // Each half ends, cancelled or not, before what it did is looked at.
+                withContext(NonCancellable) { for (job in jobs) job.join() }
+            }
+        } catch (error: CancellationException) {
+            // The run was cancelled: each half that ran ended with the cancellation as its failure.
+        }
+        val undo = ArrayList<() -> Unit>()
+        var passed = false
+        var shieldedResult: HalfResult<ModuleUpdate<ShieldedSummary>>? = null
+        val sr = s
+        if (sr != null) {
+            val error = sr.exceptionOrNull()
+            if (error == null) {
+                shieldedResult = HalfResult.passed(sr.getOrThrow())
+                passed = true
+            } else {
+                shieldedResult = if (error is TargetGone) HalfResult.gone(error) else HalfResult.failed(error)
+                shielded.restore(shieldedBefore)
+                undo.add { journal.rollback(prefix = shielded.prefix + "/") }
+                undo.add { stateFile.update { it.copy(shielded = recordBefore.shielded) } }
+            }
+        }
+        var dustResult: HalfResult<ModuleUpdate<DustSummary>>? = null
+        val dr = d
+        if (dust != null && dustBefore != null && dr != null) {
+            val error = dr.exceptionOrNull()
+            if (error == null) {
+                dustResult = HalfResult.passed(dr.getOrThrow())
+                passed = true
+            } else {
+                dustResult = if (error is TargetGone) HalfResult.gone(error) else HalfResult.failed(error)
+                dust.restore(dustBefore)
+                undo.add { journal.rollback(prefix = dust.prefix + "/") }
+                undo.add { stateFile.update { it.copy(dust = recordBefore.dust) } }
+            }
+        }
+        if (!passed) {
+            // Nothing passed: storage goes back whole.
+            try {
+                journal.rollback()
+            } catch (error: Exception) {
+                log.add("storage could not be put back: ${describeError(error)}")
+            }
+            stateFile.restore(recordBefore)
+        } else {
+            for (step in undo) {
+                try {
+                    step()
+                } catch (error: Exception) {
+                    log.add("storage could not be put back: ${describeError(error)}")
+                }
+            }
+            journal.commit()
+        }
+        return Pair(shieldedResult, dustResult)
+    }
+
+    /**
+     * Keeps a report, and only the last 60: a wallet that syncs at every height makes one every few seconds. A sync's
+     * (`sync`; not a read of where coins were spent) is kept apart too, as the last full or incremental sync, until the
+     * next of its kind, and saved.
+     */
+    internal fun keep(report: SyncReport, sync: Boolean = true) {
+        reports = (reports + report).takeLast(syncReportsKept)
+        if (!sync) return
+        if (report.kind == "first") lastFullSync = report else lastIncrementalSync = report
+        saveReports()
+    }
+
+    /** Where the last full and incremental syncs' reports are saved. */
+    internal val reportsKey: String get() = "$prefix/reports.json"
+
+    /**
+     * Saves the last full and incremental syncs' reports, on the caller's thread (a sync's, never the screens'). A write
+     * that fails is not the sync's failure: the reports are shown from memory until the next launch.
+     */
+    private fun saveReports() {
+        val data = runCatching {
+            reportsJson.encodeToString(SavedReports.serializer(), SavedReports(full = lastFullSync, incremental = lastIncrementalSync)).toByteArray(Charsets.UTF_8)
+        }.getOrNull() ?: return
+        runCatching { journal.write(reportsKey, data) }
+    }
+
+    /**
+     * Reads the reports an earlier session saved: none when there is no file (a build before this one saved none), or
+     * one this build cannot read or whose format it does not know.
+     */
+    private fun loadReports() {
+        val data = runCatching { journal.read(reportsKey) }.getOrNull() ?: return
+        val saved = runCatching { reportsJson.decodeFromString(SavedReports.serializer(), data.toString(Charsets.UTF_8)) }.getOrNull() ?: return
+        if (saved.format != SavedReports.currentFormat) return
+        lastFullSync = saved.full
+        lastIncrementalSync = saved.incremental
+    }
+
+    /** The last incremental update (`update`), in memory only: Details shows its requests beside the last syncs'. */
+    var lastUpdate: SyncReport? = null
+        private set
+
+    /**
+     * The latest height the wallet knows of: an answer's `X-Umbra-Height`, a sync's manifest, a topic message applied.
+     * The delay before a private read is counted against it.
+     */
+    var heightSeen: Long? = null
+        internal set
+
+    /** Raises `heightSeen` to `height`. */
+    internal fun see(height: Long?) {
+        if (height == null) return
+        heightSeen = maxOf(heightSeen ?: height, height)
+    }
+
+    /**
+     * The height since which something found waits to be read privately: the oldest candidate of either half (one of
+     * unknown height counts as found at 0), or a Dust chain to check; null when nothing waits.
+     */
+    val pendingSince: Long?
+        get() {
+            val heights = ArrayList<Long>()
+            heights.addAll(shielded.state.candidates.map { it.foundHeight ?: 0 })
+            val d = dust
+            if (d != null) {
+                heights.addAll(d.state.candidates.map { it.foundHeight ?: 0 })
+                d.toCheckSince?.let { heights.add(it) }
+            }
+            return heights.minOrNull()
+        }
+
+    /**
+     * Whether the private read of what was found is due: something waits, and the wallet's delay (`readDelay` blocks)
+     * has passed since the oldest of it was found.
+     */
+    fun privateReadDue(): Boolean {
+        val since = pendingSince ?: return false
+        val now = heightSeen ?: return true
+        return now - since >= readDelay
+    }
+
+    /** Blocks left before the private read of what was found: 0 when it is due, null when nothing waits. */
+    val readIn: Long?
+        get() {
+            val since = pendingSince ?: return null
+            val now = heightSeen ?: return 0
+            return maxOf(0L, since + readDelay - now)
+        }
+
+    /**
+     * One incremental update (specification FR-012, FR-013): the one path of a sync (`run`), its private read made only
+     * once what was found is due after the wallet's delay (`privateReadDue`), at the target height `height` (a topic
+     * message's: the next one in step, or the one that showed a missed height) or, with none, the server's height.
+     * `readFiles` false: a topic message in step brought the files to `height` (the files it does not carry are read as
+     * of it for the private read). Its report is of kind `update`, kept with the reports and as `lastUpdate`, never as a
+     * sync's. Returns the entries each half's files gained, and whether the private read ran. Cancelled, it stops as a
+     * sync does, keeps no report, and returns what it did.
+     */
+    suspend fun update(readFiles: Boolean, height: Long? = null): UpdateOutcome {
+        var outcome = UpdateOutcome(shielded = 0, dust = 0, privateRead = false)
+        try {
+            withContext(Dispatchers.IO) {
+                val meter = Meter()
+                val log = LogLines()
+                val startedAt = isoNow()
+                val started = monotonicMilliseconds()
+                val done = run(meter, log, sync = false, readFiles = readFiles, given = height)
+                outcome = UpdateOutcome(shielded = done.gainedShielded, dust = done.gainedDust, privateRead = done.privateRead)
+                // Cancelled: each half it interrupted went back; no report.
+                if (!isActive) return@withContext
+                val report = SyncReport(
+                    startedAt = startedAt, wallMs = monotonicMilliseconds() - started, kind = "update", scanner = scanner.name,
+                    phases = meter.phases, totals = meter.totals(), requests = meter.requests, shielded = null, dust = null, log = log.all,
+                    error = if (done.errors.isEmpty()) null else done.errors.joinToString("; "),
+                )
+                keep(report, sync = false)
+                lastUpdate = report
+            }
+        } catch (cancelled: CancellationException) {
+            // The caller's coroutine cancelled: what the update did is returned all the same, as the Swift's update does.
+        }
+        return outcome
+    }
+
+    /** Notes the height since which a Dust chain waits for a check, when one does and none was noted (no request). */
+    internal fun noteChainsToCheck() {
+        val d = dust ?: return
+        if (d.toCheckSince == null && runCatching { d.chainsToCheck(keys = keys) }.getOrNull() == true) d.toCheckSince = heightSeen ?: 0
+    }
+
+    /** Saves the files the topic's messages grew and the state, between syncs. */
+    fun saveFiles() {
+        shielded.saveFiles()
+        dust?.saveFiles()
+    }
+
+    /** Reads, on demand, where the spent coins were spent (the nullifier table). Cancelled, it puts everything back and throws. */
+    suspend fun readSpendPlaces(): SyncReport = withContext(Dispatchers.IO) {
+        val meter = Meter()
+        val log = LogLines()
+        val startedAt = isoNow()
+        val error = keepingStateOnFailure {
+            umbra.wallet.readSpendPlaces(context(SyncModule.shielded, meter, log), shielded)
+        }
+        val report = SyncReport(
+            startedAt = startedAt, kind = "incremental", scanner = scanner.name, phases = meter.phases, totals = meter.totals(),
+            requests = meter.requests, shielded = null, dust = null, log = log.all, error = error,
+        )
+        keep(report, sync = false)
+        report
+    }
+
+    /** The timings of the scan on this device, from the last `measureScan`. */
+    var scanMeasurements: List<ScanMeasurement> = emptyList()
+        private set
+
+    /**
+     * Times the scan on this device: the commitments file held, repeated to each size, with the wallet's own key.
+     * Nothing is sent. Each scanner the wallet's scanner names is timed; the CPU's threads up to 100,000 entries, as the
+     * web wallet's, which times WebGPU beyond them. Ported from `measureScan` of the web wallet's `src/wallet.ts`.
+     */
+    suspend fun measureScan(sizes: List<Long> = listOf(75_000, 250_000, 1_000_000)): List<ScanMeasurement> {
+        val file = shielded.commitments
+        if (file.isEmpty()) throw WalletError("no commitments file is held yet: sync first")
+        val out = ArrayList<ScanMeasurement>()
+        val scanners = scanner.measured()
+        for (size in sizes) {
+            val timed = scanners.filter { !(it.name.startsWith("cpu") && size > 100_000) }
+            if (timed.isEmpty()) continue
+            val entries = ByteArray(Math.multiplyExact(size, commitmentEntryBytes.toLong()).toInt())
+            var at = 0
+            while (at < entries.size) {
+                val count = minOf(file.size, entries.size - at)
+                file.copyInto(entries, destinationOffset = at, startIndex = 0, endIndex = count)
+                at += count
+            }
+            for (each in timed) {
+                val started = monotonicMilliseconds()
+                val hits = each.scan(entries, keys = keys, progress = null)
+                val ms = monotonicMilliseconds() - started
+                out.add(ScanMeasurement(scanner = each.name, entries = size, ms = ms, microsecondsPerEntry = ms * 1000 / size.toDouble(), matches = hits.size.toLong()))
+            }
+        }
+        scanMeasurements = out.toList()
+        return out.toList()
+    }
+
+    /**
+     * Follows new heights through the topics `shielded.generations` and `dust.generations`: each message's
+     * bytes are appended to the files held and compared with the wallet's keys on the device, and what is found is read
+     * privately once the wallet's delay has passed (`update`). A following that runs is stopped first. The owner opens
+     * its socket (`Follow.run`) and runs its work.
+     */
+    fun follow(): Follow {
+        stopFollowing()
+        val follow = Follow(wallet = this)
+        following = follow
+        return follow
+    }
+
+    /** Stops following: the socket closes, and its record is kept, as stopped, for the view. */
+    fun stopFollowing() {
+        val follow = following ?: return
+        follow.stop()
+        stoppedSocket = follow.socketView
+        following = null
+    }
+
+    /**
+     * Drops everything this wallet stored for this server, the saved reports and the transfers sent with it, and stops
+     * following. The reports held in memory stay, and are saved again with the next sync's; the transfers sent go (the
+     * app's Full Sync drops what every server gave, so their records would mark coins of a state no longer held).
+     */
+    fun forget() {
+        stopFollowing()
+        filesAt = FilesAt()
+        shielded.forget()
+        dust?.forget()
+        stateFile.delete()
+        journal.delete(reportsKey)
+        transfers = emptyList()
+        journal.delete(transfersKey(prefix))
+    }
+
+    /** The wallet as the screens show it; the Dust is valued at `at`, milliseconds since 1970 (now by default). */
+    fun view(at: Long = currentMilliseconds()): WalletView {
+        val s = shielded
+        val coins = s.state.coins.map { c ->
+            val spend = c.spend
+            val placed = spend as? SpendPlace.placed
+            CoinView(
+                position = c.position, commitment = c.commitment, nullifier = c.nullifier, type = c.type, nonce = c.nonce, value = c.value,
+                spent = c.isSpent, spentHeight = placed?.height, spentTransaction = placed?.transactionIndex, foundAt = c.foundAt,
+                pathHeight = c.pathHeight, sentIn = c.sentIn, groupReadFull = s.groups[c.position / groupSize]?.full == true,
+            )
+        }
+        val d = dust
+        return WalletView(
+            walletId = keys.walletId(), server = server, network = network, addresses = keys.addressesView(network = network),
+            genesis = s.state.manifest?.genesis, shieldedHeight = s.state.manifest?.height, shieldedBlockTime = s.state.manifest?.blockTime,
+            entries = s.state.scanned, coins = coins, balances = s.balances(), pending = s.state.candidates.size.toLong(), dust = dustView(at = at),
+            parameters = parameters, prover = prover, node = node, feeReady = if (d != null) feeChains(keys = keys, wallet = d).isNotEmpty() else false,
+            tables = tables(), held = held(), padding = options.padding.rawValue, following = following?.status,
+            socket = following?.socketView ?: stoppedSocket, readDelay = readDelay, readIn = readIn, sent = transfers,
+        )
+    }
+
+    /**
+     * The Dust half as the screens show it, valued at `at` (milliseconds): each chain's last coin, what it is worth and
+     * what an empty coin of it gains in a second.
+     */
+    private fun dustView(at: Long): DustView? {
+        val d = dust ?: return null
+        val owner = keys.dustPublicKey() ?: return null
+        val parameters = d.state.manifest?.let { dustParameters(it) }
+        val now = (at / 1000).toULong()
+        var balance = "0"
+        val chains = ArrayList<ChainView>()
+        for (chain in d.state.chains) {
+            val parts = firstCoinRecordParts(chain.record)
+            var value = "0"
+            var perSecond = "0"
+            if (parameters != null) {
+                value = chainValue(owner = owner, chain = chain, now = now, parameters = parameters)
+                // An empty coin made now, valued a second later.
+                perSecond = RustDust.updatedValue(
+                    ctime = now, initialValue = "0", generation = generationInfo(owner = owner, record = chain.record),
+                    now = now + 1u, parameters = parameters,
+                )
+            }
+            balance = addDecimal(balance, value)
+            val last = chain.last
+            chains.add(
+                ChainView(
+                    index = chain.index, firstPosition = chain.first.mtIndex, position = last.mtIndex, steps = chain.steps.toLong(), status = chain.status.rawValue,
+                    nightValue = parts.nightValue.toString(), nightSpentTime = parts.spentTime?.toString(), initialValue = last.initialValue,
+                    ctime = isoString(milliseconds = last.ctime.toLong() * 1000), seq = last.seq.toLong(), nonce = decimalOfLittleEndian(last.nonce),
+                    commitment = decimalOfLittleEndian(RustDust.commitment(qualified(last, owner = owner))), backingNight = last.backingNight,
+                    value = value, perSecond = perSecond, commitmentPathHeight = chain.commitmentPathHeight, generationPathHeight = chain.generationPathHeight,
+                    sentIn = chain.sentIn,
+                ),
+            )
+        }
+        return DustView(
+            height = d.state.manifest?.height, blockTime = d.state.manifest?.blockTime, eraFirstHeight = d.state.manifest?.eraFirstHeight,
+            chains = chains.toList(), balance = balance, at = isoString(milliseconds = at), pending = d.state.candidates.size.toLong(),
+        )
+    }
+
+    private fun tables(): List<TableView> {
+        val out = ArrayList<TableView>()
+        for (manifest in listOfNotNull(shielded.state.manifest, dust?.state?.manifest)) {
+            for (name in manifest.presentNames) {
+                if (!manifest.servesTable(name)) continue
+                val entry = manifest.names[name]!!
+                val records = entry.entries ?: entry.leaves
+                    ?: (if (name == "paths") manifest.names["commitments"]?.entries else if (name == "generation-paths") manifest.names["first-coins"]?.entries else null)
+                out.add(
+                    TableView(
+                        module = manifest.module.rawValue, name = name, records = records, tables = entry.tables!!, rows = entry.rows!!,
+                        cols = entry.cols!!, requestBytes = manifest.profile.requestBytes(rows = entry.rows!!),
+                        answerBytes = manifest.profile.answerBytes(cols = entry.cols!!),
+                    ),
+                )
+            }
+        }
+        return out.toList()
+    }
+
+    private fun held(): List<HeldBytes> {
+        val s = shielded
+        val out = arrayListOf(
+            HeldBytes("shielded: commitments file", s.commitments.size.toLong()),
+            HeldBytes("shielded: nullifier file", s.nullifiers.size.toLong()),
+            HeldBytes("shielded: group roots", s.roots.size.toLong()),
+            HeldBytes("shielded: masks", s.masks.heldBytes),
+            HeldBytes("shielded: group records read", s.groups.values.sumOf { it.record.size.toLong() }),
+        )
+        val d = dust
+        if (d != null) {
+            out.add(HeldBytes("dust: first-coins map", d.map.size.toLong()))
+            out.add(HeldBytes("dust: spend file", d.spendsFile.size.toLong()))
+            out.add(HeldBytes("dust: group roots of both trees", (d.roots.size + d.generationRoots.size).toLong()))
+            out.add(HeldBytes("dust: masks", d.masks.heldBytes))
+        }
+        return out.toList()
+    }
+}
+
+/** A chain whose last coin can pay a fee now, with what it is worth at the declared time. */
+data class FeeChain(
+    val chain: DustChain,
+    /** Specks at `ctime`. */
+    val value: String,
+    /** The declared time a fee paid with it takes: the last Dust sync's block time, seconds since 1970. */
+    val ctime: ULong,
+    val height: Long,
+)
+
+/**
+ * The chains whose last coin can pay a fee now, most valuable first: checked at the last sync, not spent by a transfer
+ * sent, both paths read at the last sync's height, and made before its block time. Ported from `feeChains` of the web
+ * wallet's `src/send/dust.ts` (the rest of that file is sending, phase 8 of the plan).
+ */
+fun feeChains(keys: WalletKeys, wallet: DustWallet): List<FeeChain> {
+    val m = wallet.state.manifest ?: return emptyList()
+    val owner = keys.dustPublicKey() ?: return emptyList()
+    val ctime = millisecondsOf(iso = m.blockTime)
+    val parameters = dustParameters(m)
+    val out = ArrayList<FeeChain>()
+    for (chain in wallet.state.chains) {
+        if (chain.status != DustChainStatus.checked || chain.sentIn != null) continue
+        if (chain.commitmentPath == null || chain.generationPath == null) continue
+        if (chain.commitmentPathHeight != m.height || chain.generationPathHeight != m.height) continue
+        if (chain.last.ctime.toLong() * 1000 > ctime) continue
+        val value = chainValue(owner = owner, chain = chain, now = (ctime / 1000).toULong(), parameters = parameters)
+        out.add(FeeChain(chain = chain, value = value, ctime = (ctime / 1000).toULong(), height = m.height))
+    }
+    return out.sortedWith { a, b -> compareDecimal(b.value, a.value) }
+}
+
+/** What a throwing body gave, as a value: its cancellation too, so a half that was stopped goes back. */
+internal suspend fun <T> outcome(body: suspend () -> T): Result<T> =
+    try {
+        Result.success(body())
+    } catch (error: Throwable) {
+        Result.failure(error)
+    }
+
+/** The time now as `toISOString` writes it: `2026-11-30T12:34:56.789Z`. */
+internal fun isoNow(): String = isoString(milliseconds = currentMilliseconds())
+
+/** Milliseconds since 1970 now, as JavaScript's `Date.now()`. */
+fun currentMilliseconds(): Long = System.currentTimeMillis()
+
+/** A time in milliseconds since 1970 as `toISOString` writes it: `2026-11-30T12:34:56.789Z`. */
+fun isoString(milliseconds: Long): String {
+    val seconds = Math.floorDiv(milliseconds, 1000L)
+    val ms = milliseconds - seconds * 1000
+    val t = LocalDateTime.ofEpochSecond(seconds, 0, ZoneOffset.UTC)
+    return String.format(
+        Locale.ROOT, "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ", t.year, t.monthValue, t.dayOfMonth, t.hour, t.minute, t.second, ms,
+    )
+}
+
+/** Milliseconds since 1970 of a time as `Date.parse` reads `2026-12-01T01:42:30Z` or `2026-12-01T01:42:30.123Z`. */
+fun millisecondsOf(iso: String): Long {
+    val time = runCatching { OffsetDateTime.parse(iso, DateTimeFormatter.ISO_OFFSET_DATE_TIME) }.getOrNull()
+        ?: throw WalletError("not a time: $iso")
+    val instant = time.toInstant()
+    return instant.epochSecond * 1000 + Math.round(instant.nano / 1_000_000.0)
+}
+
+/** A non-negative integer of little-endian bytes in decimal, as JavaScript's `bigint.toString()`. */
+fun decimalOfLittleEndian(bytes: ByteArray): String = BigInteger(1, bytes.reversedArray()).toString()
+
+/** Compares two non-negative decimal integers: negative, zero or positive. */
+internal fun compareDecimal(a: String, b: String): Int {
+    val x = a.trimStart('0')
+    val y = b.trimStart('0')
+    if (x.length != y.length) return if (x.length < y.length) -1 else 1
+    return if (x == y) 0 else if (x < y) -1 else 1
+}
+
+/** A JSON value as JavaScript's `String(value)` writes it in a template. */
+internal fun jsString(value: JSONValue): String = when (value) {
+    is JSONValue.String -> value.value
+    is JSONValue.Number -> value.value.text
+    is JSONValue.Bool -> if (value.value) "true" else "false"
+    JSONValue.Null -> "null"
+    else -> value.compactText
+}

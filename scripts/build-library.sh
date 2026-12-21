@@ -10,7 +10,7 @@
 #   [RUST_CLIENT=<Rust repository>] [JOBS=4] [SKIP_BUILD=1] scripts/build-library.sh
 #
 # SKIP_BUILD=1 copies what the Rust repository's dist/android already holds. ANDROID_NDK_HOME defaults to the
-# Homebrew path of the README.
+# Homebrew path of docs/running.md.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 RUST="$(cd "${RUST_CLIENT:-$HERE/../universal-gpu-reinspire-client}" && pwd)"

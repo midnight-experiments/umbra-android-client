@@ -28,8 +28,9 @@ HERE="$(cd "$(dirname "$0")/.." && pwd)"
 : "${MATERIAL:?MATERIAL: the folder of the 12 files of the proving material}"
 UPSTREAM="${UPSTREAM:-http://127.0.0.1:10620}"
 NODE="${NODE:-wss://preprod-rpc.zkdojo.com}"
-ALL_CLASSES="UmbraWalletAppUITests FirstSyncUITests StatusUITests OpenChecksUITests LogoutUITests LogoutDuringSyncUITests
-  NoRequestUITests SavedReportsUITests ProverUITests SendUITests KillDuringSubmissionUITests ProofServerUITests"
+ALL_CLASSES="UmbraWalletAppUITests FirstSyncUITests UnshieldedUITests StatusUITests OpenChecksUITests LogoutUITests
+  LogoutDuringSyncUITests NoRequestUITests SavedReportsUITests ProverUITests SendUITests KillDuringSubmissionUITests
+  ProofServerUITests"
 CLASSES="${CLASSES:-$ALL_CLASSES}"
 GATED="${GATED:-testMaterialFromTheDataProvider}"
 mkdir -p "$OUT"
@@ -38,7 +39,7 @@ OUT="$(cd "$OUT" && pwd)"
 CLEAN=(env -u PSS_MNEMONIC_A -u PSS_MNEMONIC_B)
 
 # Ports this Mac's servers use or keep, never taken here, and those taken already by this script.
-TAKEN=" 10540 10550 10560 10600 10620 10640 10641 "
+TAKEN=" 10540 10550 10560 10600 10610 10620 10640 10641 "
 pick() {
   PICKED=""
   for _ in $(seq 1 100); do

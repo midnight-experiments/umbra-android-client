@@ -1,7 +1,8 @@
 // What the Config screen holds: the UmbraDB server's and the Midnight node's addresses, the network and the genesis
 // expected, the start date, the padding of the PIR calls, whether synced data is kept on the device, and the following
-// of new heights. Nothing of it is secret; it is kept in the app's settings as one JSON value (`Settings`), as the web
-// wallet keeps its configuration in the browser's local storage (`src/ui/main.ts`, `loadConfig`).
+// of new heights; and, set on the Wallet screen, whether the wallet reads its unshielded tokens. Nothing of it is
+// secret; it is kept in the app's settings as one JSON value (`Settings`), as the web wallet keeps its configuration in
+// the browser's local storage (`src/ui/main.ts`, `loadConfig`).
 //
 // The default addresses come from the build (`BuildConfig.UMBRA_DEFAULT_SERVER`, `UMBRA_DEFAULT_NODE`, set in
 // `app/build.gradle.kts`), as the web wallet's come from the addresses its dev server was started with: the public
@@ -76,6 +77,12 @@ data class AppConfig(
     /** Where the prover's proving material is downloaded from (Details, Prover). */
     val materialSource: String = MaterialStore.defaultSource,
     /**
+     * Whether the wallet reads its unshielded outputs (`/unshielded/…`, the topic `unshielded.changes`): on from the
+     * first sync, until the switch of the Wallet screen's Unshielded tokens section turns it off. Each read names the
+     * wallet's unshielded address to the server. A configuration saved before the switch existed loads with it on.
+     */
+    val unshielded: Boolean = true,
+    /**
      * Where a transfer is proved: `app`, the prover in this app (the default), or `server`, the proof server at
      * `proofServer`, which is given the coins' secret keys and so should be the user's own.
      */
@@ -144,6 +151,7 @@ data class AppConfig(
                     maxCalls = 4,
                 ),
                 readDelay = maxOf(0, delay).toLong(),
+                unshielded = unshielded,
                 node = n.ifEmpty { null },
             )
         }

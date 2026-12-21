@@ -44,7 +44,8 @@ class DetailsUITests : WalletUITest() {
         val headers = detailsSections.map { sectionHeader(it) }
         assertTrue(headers[0].waitForExistence(5.0))
         // Every section folded, in order, the two syncs at the top. The order is compared between the headers' frames,
-        // the list scrolled to the top and to its end.
+        // the list scrolled to the top and to its end, for the headers on the screen: the iOS list's rows off the screen
+        // do not exist, while here every row is composed and one wholly off the screen has an empty frame.
         val labels = ArrayList<String>()
         for ((key, header) in detailsSections.zip(headers)) {
             if (!header.exists) reveal(header)
@@ -54,11 +55,11 @@ class DetailsUITests : WalletUITest() {
         }
         reveal(headers[0])
         for ((above, below) in headers.zip(headers.drop(1))) {
-            if (above.exists && below.exists) assertTrue("${above.name} above ${below.name}", above.frame.top < below.frame.top)
+            if (above.isHittable && below.isHittable) assertTrue("${above.name} above ${below.name}", above.frame.top < below.frame.top)
         }
         reveal(headers.last())
         for ((above, below) in headers.zip(headers.drop(1))) {
-            if (above.exists && below.exists) assertTrue("${above.name} above ${below.name}", above.frame.top < below.frame.top)
+            if (above.isHittable && below.isHittable) assertTrue("${above.name} above ${below.name}", above.frame.top < below.frame.top)
         }
         reveal(headers[0])
         assertFalse("no phase while folded", el("shielded · scan").exists)

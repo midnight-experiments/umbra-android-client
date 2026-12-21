@@ -7,9 +7,10 @@
 // before any sync ends. A sync that runs shows its phases in the section of its kind, under the header of the last
 // one. Under them the last incremental update, its requests beside a sync's, held in memory only: the files' new bytes and
 // the scan, and the private read of what it found once the delay passed. Then the WebSocket's card (`SocketCard.kt`); the
-// sizes of the tables and of what is held on the device; the scan (which ran last) and its measurement; the ledger
-// parameters of the last sync; and the earlier syncs, the read of where coins were spent among them: the last 4, and a
-// sheet of all of them (`SyncsSheet`). Then the transfers sent (`TransfersSection.kt`), and the prover
+// unshielded outputs (what the wallet holds of `mod-unshielded`, its last read and its topic's state, or that they are
+// not read); the sizes of the tables and of what is held on the device; the scan (which ran last) and its measurement;
+// the ledger parameters of the last sync; and the earlier syncs, the read of where coins were spent among them: the last
+// 4, and a sheet of all of them (`SyncsSheet`). Then the transfers sent (`TransfersSection.kt`), and the prover
 // (`ProverSection.kt`).
 //
 // Ported from the iOS wallet's App/UmbraWalletApp/Views/DetailsScreen.swift.
@@ -35,6 +36,8 @@ import kotlin.math.ceil
 import umbra.client.JSONValue
 import umbra.wallet.RequestLog
 import umbra.wallet.SyncReport
+import umbra.wallet.UnshieldedTopicState
+import umbra.wallet.WalletView
 
 /** How many earlier syncs the section lists; the rest are in the sheet its button opens. */
 const val earlierShown = 4
@@ -49,6 +52,7 @@ fun DetailsScreen() {
             syncSection(s, full = false)
             updateSection(s)
             SocketCard(socket = s.view.socket, readDelay = s.view.readDelay)
+            unshieldedSection(s.view)
             sizes(s)
             scan(s)
             s.view.parameters?.let { parameters(it) }
@@ -117,6 +121,82 @@ private fun syncSection(s: WalletState, full: Boolean) {
                 }
             } else {
                 Text("None yet", Modifier.testTag("none-$tag"), color = scheme.secondary)
+            }
+        },
+        footer = footer,
+    )
+}
+
+/**
+ * "Unshielded outputs" (the web wallet's `unshieldedSection`): what the wallet holds of `mod-unshielded`, how it was read
+ * last, and the topic's state; or that the wallet does not read them, or has no unshielded key.
+ */
+@Composable
+private fun unshieldedSection(v: WalletView) {
+    val scheme = LocalScheme.current
+    val u = v.unshielded
+    val under = when {
+        v.addresses.unshielded == null -> "No unshielded key"
+        u == null -> "Not read: off on the Wallet screen"
+        u.served == false -> "Not served by this server"
+        else -> u.height?.let { "${plural(u.outputs.size, "output")} at height ${int(it)}" } ?: "Not read yet"
+    }
+    val footer: (@Composable () -> Unit)? = if (u != null) {
+        {
+            Text(
+                "The server is asked for the outputs of this address in the clear: an unshielded address and its outputs are public on chain, " +
+                    "and the server learns that this device asks about it. Nothing of the shielded tokens or the Dust is in these requests.",
+            )
+        }
+    } else {
+        null
+    }
+    FoldingSection(
+        key = "unshielded",
+        header = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("Unshielded outputs")
+                Text(under, Modifier.testTag("unshielded-under"), style = Fonts.subheadline, color = scheme.secondary)
+            }
+        },
+        content = {
+            if (v.addresses.unshielded == null) {
+                Text("This wallet was opened from a Zswap seed: it has no unshielded address.", style = Fonts.footnote, color = scheme.secondary)
+            } else if (u != null) {
+                PairRow(name = "Address asked by", value = u.address, mono = true, long = true)
+                PairRow(
+                    name = "Served by this server",
+                    value = u.served?.let { if (it) "yes" else "no: its routes answer not found" } ?: "not known yet",
+                    valueID = "unshielded-served",
+                )
+                PairRow(name = "Synced to height", value = u.height?.let { int(it) } ?: "–", valueID = "unshielded-height")
+                PairRow(name = "Outputs held", value = "${int(u.outputs.size)}, ${int(u.outputs.count { !it.spent })} unspent", valueID = "unshielded-held")
+                PairRow(
+                    name = "Last read",
+                    value = u.lastRead?.let {
+                        "${clockOf(it.at)} UTC: ${if (it.read.kind == "outputs") "every output, then the changes since" else "the changes since the synced height"}, " +
+                            "${plural(it.read.rows, "row")} in ${plural(it.read.pages, "page")}"
+                    } ?: "none in this session",
+                    valueID = "unshielded-last-read",
+                )
+                PairRow(
+                    name = "Topic",
+                    value = when (u.topic) {
+                        UnshieldedTopicState.subscribed -> if (u.inStep) "subscribed, in step" else "subscribed, being put in step"
+                        UnshieldedTopicState.refused -> "refused by the server"
+                        else -> "not subscribed"
+                    },
+                    valueID = "unshielded-topic",
+                )
+                u.problem?.let { Text(it, style = Fonts.footnote, color = Brand.danger) }
+            } else {
+                Text(
+                    "The wallet does not read its unshielded outputs: the switch of the Wallet screen's Unshielded tokens section is off, and no " +
+                        "request names the wallet's unshielded address.",
+                    Modifier.testTag("unshielded-details-off"),
+                    style = Fonts.footnote,
+                    color = scheme.secondary,
+                )
             }
         },
         footer = footer,

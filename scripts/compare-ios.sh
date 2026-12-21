@@ -5,7 +5,11 @@
 # the height it read when it started (scripts/stand-in-server.mjs --pin) and records the requests it received.
 #
 #   NAME=PSS_MNEMONIC_A OUT=<folder> PORT=<free port above 10000> IOS_SYNC=<umbra-sync binary> \
-#     SERVER=http://127.0.0.1:10620 [PADDING=pow2] [SYNCS=1] [NO_DUST=1] [RESTART=1 [SECOND_PIN=30]] scripts/compare-ios.sh
+#     SERVER=http://127.0.0.1:10620 [PADDING=pow2] [SYNCS=1] [NO_DUST=1] [UNSHIELDED=1] [RESTART=1 [SECOND_PIN=30]] \
+#     scripts/compare-ios.sh
+#
+# UNSHIELDED=1 reads the unshielded tokens too (`--unshielded` on both sides): the stand-in gives each unshielded request
+# the answer it gave the first time, so both read their rows at one height, and their unshielded parts are compared.
 #
 # RESTART=1 compares a restart: each side syncs once, its process ends, and a new process opens what the first stored
 # (`--storage`, a folder of each side's own, deleted at the end) and syncs again at a later height, the stand-in's
@@ -54,6 +58,7 @@ for _ in $(seq 1 100); do grep -q "stand-in on" "$OUT/$LABEL-stand-in.log" 2>/de
 cat "$OUT/$LABEL-stand-in.log"
 AT="$(plain node -e 'console.log(new Date().toISOString())')"
 COMMON=(--server "http://127.0.0.1:$PORT" --env "$NAME" --padding "$PADDING" --syncs "$SYNCS" --scan cpu --scan-threads 8 --at "$AT")
+if [[ -n "${UNSHIELDED:-}" ]]; then COMMON+=(--unshielded); fi
 
 count() { wc -l < "$OUT/$LABEL-server.jsonl" | tr -d ' '; }
 if [[ -n "$RESTART" ]]; then

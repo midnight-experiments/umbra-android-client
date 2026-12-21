@@ -5,7 +5,11 @@
 //
 // The routes are UmbraDB's by area: `/shielded/…` for `mod-shielded`, `/dust/…` for `mod-dust`, `/chain/parameters`,
 // and the topics `shielded.generations` and `dust.generations`. A path under a module's name is forwarded like any
-// other path, and the real server answers it 404.
+// other path, and the real server answers it 404. The unshielded outputs' routes, `/unshielded/outputs` and
+// `/unshielded/changes` (`mod-unshielded`), are forwarded as they are (they name no height of their own; with --pin, the
+// first answer to each request is given again to the same request), and recorded with their query, the wallet's
+// unshielded address in it (public on chain; no secret). The topic
+// `unshielded.changes` is relayed with the others: the wallet's subscription up, the server's frames down.
 //
 //   node scripts/stand-in-server.mjs --upstream http://127.0.0.1:10540 --port 10901 --log requests.jsonl
 //        [--pin [--hold-back-nullifiers K]] [--manifest-genesis HEX] [--fail-file NAME --fail-times K] [--gone-after N]
@@ -37,7 +41,9 @@
 //                       routes name their height themselves and are forwarded as they are: once H leaves the real
 //                       server's window (20 heights), they are refused `410 height-gone` by the real server. The ledger
 //                       parameters route (`/chain/parameters`) is answered with what it answered when the stand-in
-//                       started.
+//                       started. The unshielded routes are forwarded, and the first `200` answer to each path and query
+//                       is kept and given to every later request of the same path and query, so two wallets that read
+//                       one after the other read their unshielded rows at one height.
 // --save-pinned DIR     with --pin: writes each pinned manifest's text to DIR/<module>-manifest.json.
 // --second-pin S        with --pin: S seconds after the first pin, the latest manifests (height H2) and their files that
 //                       change in place are pinned too ("pinned again" in the output); then the latest file route
@@ -78,7 +84,15 @@
 //                                                   the body replaced by text that is not JSON; `cut`, the headers
 //                                                   say the whole length and half the body is sent before the
 //                                                   connection closes; `flip`, the middle byte of the body changed
-//                         POST /__stand-in/clear    ends the holds, failures and malformed answers set
+//                         POST /__stand-in/absent   {"prefix" or "match"}: every request whose path starts with `prefix`
+//                                                   (or matches `match`) is answered `404 not-found` in the core's
+//                                                   envelope, as a server answers for a module it does not serve,
+//                                                   until `clear`; with "topic", a subscription that names that
+//                                                   topic is refused with the server's error frame for a topic it
+//                                                   does not have, and is not sent up
+//                         POST /__stand-in/frame    the body (text) is sent down every topics socket open, as a frame
+//                                                   of the server's (a made-up `unshielded.changes` message, say)
+//                         POST /__stand-in/clear    ends the holds, failures, malformed answers and absences set
 //                         GET  /__stand-in/count?prefix=P   or   ?match=R   or   ?frame=T
 //                                                   {"count"}: the requests received so far whose path starts with P,
 //                                                   or matches the regular expression R; or the text frames received
@@ -89,8 +103,9 @@
 //                                                   on (the server's own frames are relayed either way)
 //
 // Each line of the log: { seq, method, path, status, bytesUp, bytesDown, range, ifMatch, note }.
-// Copied from the iOS wallet's scripts/ (umbra-ios-client 70365fb with the route names of UmbraDB 07fe26334); the
-// `malform` control route is Android's own.
+// Copied from the iOS wallet's scripts/ (umbra-ios-client 70365fb with the route names of UmbraDB 07fe26334, and its
+// unshielded part: the routes and topic relayed, the `absent` and `frame` control routes); the `malform` control route
+// is Android's own.
 
 import { createHash } from "node:crypto";
 import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
@@ -135,7 +150,7 @@ const MODULES = ["mod-shielded", "mod-dust"];
  * The area each module's routes and topic are served under: `/<area>/…` and `<area>.generations`. The module's name
  * stays what a file's etag hashes, what the output and `--save-pinned` name, and the key of the pinned state.
  */
-const AREA = { "mod-shielded": "shielded", "mod-dust": "dust" };
+const AREA = { "mod-shielded": "shielded", "mod-dust": "dust", "mod-unshielded": "unshielded" };
 
 /**
  * A public file's etag (UmbraDB `src/private-sync/tables/files/etag.ts`): SHA-256 of "umbradb-file-etag-1", a zero byte,
@@ -156,6 +171,8 @@ const pinned = new Map();
 let pinnedParameters;
 /** With --pin: the Dust files whose bytes change in place, as they were at the pinned height, by `<module>/<name>`. */
 const pinnedFiles = new Map();
+/** With --pin: the first `200` answer to each unshielded request, by path and query. */
+const unshieldedAnswers = new Map();
 /** The files of each module read whole at the pin. */
 const IN_PLACE = { "mod-shielded": ["date-map"], "mod-dust": ["spends", "generation-paths", "date-map"] };
 /** `spends-chunks`: an entry of 8 bytes a chunk of `spends`, of 4,096 entries. */
@@ -291,7 +308,14 @@ function record(entry) {
 
 /** With --control: the holds set (`{ prefix, ms, times }`), the prefixes failed, every path received in order, and
  * whether the topics' WebSocket is cut. */
-const control = { holds: [], failing: [], malformed: [], waiting: 0, held: 0, paths: [], frames: [], socketCut: false, madeUp: true };
+const control = {
+  holds: [], failing: [], malformed: [], absent: [], absentTopics: [], waiting: 0, held: 0, paths: [], frames: [], socketCut: false, madeUp: true,
+};
+/** What sends a text frame down each topics socket open, for `/__stand-in/frame`. */
+const downs = new Set();
+/** A server's answer for a path no module serves, and its error frame for a topic it does not have. */
+const NOT_FOUND = Buffer.from('{"error":{"code":"not-found","message":"no module API route answers this method and path"}}');
+const noTopic = (topic) => JSON.stringify({ type: "error", error: { code: "not-found", message: `no topic is named ${topic}` } });
 /** A control's path test from its `prefix` or its regular expression `match`; null for neither. */
 function matcher(input) {
   if (typeof input.prefix === "string") return { what: input.prefix, test: (path) => path.startsWith(input.prefix) };
@@ -307,7 +331,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 function answerControl(req, path, body, log, answer) {
   const json = (object) => answer(200, { "content-type": "application/json" }, Buffer.from(JSON.stringify(object)), `control: ${path}`);
   let input = {};
-  if (req.method === "POST" && path !== "/__stand-in/mark" && body.length > 0) {
+  if (req.method === "POST" && path !== "/__stand-in/mark" && path !== "/__stand-in/frame" && body.length > 0) {
     try { input = JSON.parse(body.toString("utf8")); } catch { return answer(400, {}, Buffer.from("not JSON"), "control: not JSON"); }
   }
   const url = new URL(path, "http://stand-in");
@@ -337,10 +361,24 @@ function answerControl(req, path, body, log, answer) {
       control.malformed.push({ ...m, how: input.how, times: input.times });
       return json({ malformed: control.malformed.length });
     }
+    case "POST /__stand-in/absent": {
+      const m = matcher(input);
+      if (m === null && typeof input.topic !== "string") return answer(400, {}, Buffer.from("prefix, match or topic"), "control: bad absent");
+      if (m !== null) control.absent.push(m);
+      if (typeof input.topic === "string") control.absentTopics.push(input.topic);
+      return json({ absent: control.absent.map((f) => f.what), topics: control.absentTopics });
+    }
+    case "POST /__stand-in/frame": {
+      const text = body.toString("utf8");
+      for (const down of downs) down(text, "made up: sent by the control route");
+      return json({ sockets: downs.size });
+    }
     case "POST /__stand-in/clear":
       control.holds = [];
       control.failing = [];
       control.malformed = [];
+      control.absent = [];
+      control.absentTopics = [];
       return json({ cleared: true });
     case "POST /__stand-in/socket":
       if (typeof input.open !== "boolean") return answer(400, {}, Buffer.from("open"), "control: bad socket");
@@ -413,6 +451,10 @@ const server = createServer(async (req, res) => {
     if (control.failing.some((f) => f.test(path))) {
       record({ ...log, note: "connection closed: failed by the control route" });
       req.socket.destroy();
+      return;
+    }
+    if (control.absent.some((f) => f.test(path))) {
+      answer(404, { "content-type": "application/json" }, NOT_FOUND, "not found: absent by the control route");
       return;
     }
     const hold = control.holds.find((h) => h.times > 0 && h.test(path));
@@ -536,6 +578,9 @@ const server = createServer(async (req, res) => {
         return answer(a.status, a.headers, bytes, a.note);
       }
     }
+    const unshieldedPin = values.pin && req.method === "GET" && /^\/unshielded\/(outputs|changes)\?/.test(path);
+    const kept = unshieldedPin ? unshieldedAnswers.get(path) : undefined;
+    if (kept !== undefined) return answer(200, kept.headers, kept.bytes, "pinned: the first answer to this request");
     const response = await fetch(`${upstream}${path}`, { method: req.method, headers, ...(body.length > 0 ? { body } : {}) });
     let bytes = Buffer.from(await response.arrayBuffer());
     if (manifestRoute && response.status === 200) bytes = Buffer.from(withGenesis(bytes.toString("utf8")));
@@ -544,6 +589,7 @@ const server = createServer(async (req, res) => {
       const value = response.headers.get(name);
       if (value !== null) out[name] = value;
     }
+    if (unshieldedPin && response.status === 200) unshieldedAnswers.set(path, { headers: out, bytes });
     answer(response.status, out, bytes);
   } catch (error) {
     answer(502, { "content-type": "application/json" }, Buffer.from(JSON.stringify({ error: { code: "stand-in", message: String(error) } })), "upstream failed");
@@ -596,9 +642,11 @@ server.on("upgrade", (req, socket, head) => {
     socket.write(wsFrame(1, payload));
     record({ seq: ++seq, method: "WS", path: "down", status: 0, bytesUp: 0, bytesDown: payload.length, range: null, ifMatch: null, note });
   };
+  downs.add(down);
   const end = () => {
     if (!open) return;
     open = false;
+    downs.delete(down);
     try { socket.end(wsFrame(8, Buffer.alloc(0))); } catch {}
     try { up.close(); } catch {}
   };
@@ -637,6 +685,12 @@ server.on("upgrade", (req, socket, head) => {
         const text = payload.toString("utf8");
         record({ seq: ++seq, method: "WS", path: "up", status: 0, bytesUp: payload.length, bytesDown: 0, range: null, ifMatch: null, note: text.slice(0, 200) });
         if (values.control) control.frames.push(text);
+        // A subscription to a topic made absent is refused here, as a server without the topic refuses it.
+        const refused = control.absentTopics.find((topic) => text.includes(`"${topic}"`));
+        if (refused !== undefined) {
+          down(noTopic(refused), "made up: the topic is absent by the control route");
+          continue;
+        }
         if (up.readyState === 1) up.send(text); else pending.push(text);
       } else if (opcode === 8) {
         end();

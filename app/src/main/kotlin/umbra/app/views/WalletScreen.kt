@@ -4,10 +4,12 @@
 // web wallet's Wallet tab (`walletTab` in `src/ui/main.ts`), in its order: the coins seen and not fetched (with, while
 // following with a sync every N heights, in how many blocks the fetch is due), a new wallet's 24 words (shown once),
 // the Dust total with its chains on a tap (or, for a wallet opened from a Zswap seed, that it has no Dust key), a
-// problem or a notice, and one row a shielded token with its coins on a tap, a coin's details on a tap, and "Read where
-// coins were spent". A wallet with nothing synced yet shows its first sync instead of balances of nothing: "Syncing", a
-// bar of the sync's phases done and the phase under way, then the balances; or, when that sync failed, its reason and
-// Try again.
+// problem or a notice, one row a shielded token with its coins on a tap, a coin's details on a tap, and "Read where
+// coins were spent"; then the unshielded tokens (`UnshieldedSection`): a switch, on from the first sync until it is
+// turned off (a read names the wallet's unshielded address to the server), and with it on one row a token type with its
+// outputs on a tap. A part the server does not serve says so in its place, and the others show. A wallet with nothing
+// synced yet shows its first sync instead of balances of nothing: "Syncing", a bar of the sync's phases done and the
+// phase under way, then the balances; or, when that sync failed, its reason and Try again.
 //
 // Restore's words are held by the screen alone (`remember`: never saved with the activity's state), and Paste clears
 // the clipboard it read them from. While the field holds words, and while a new wallet's words show, the window's
@@ -87,6 +89,9 @@ import umbra.wallet.ChainView
 import umbra.wallet.CoinView
 import umbra.wallet.DustView
 import umbra.wallet.SyncProgress
+import umbra.wallet.UnshieldedOutputView
+import umbra.wallet.UnshieldedTopicState
+import umbra.wallet.UnshieldedView
 import umbra.wallet.WalletView
 import umbra.wallet.isoString
 
@@ -129,7 +134,13 @@ private fun walletSections(s: WalletState) {
     PendingBanner(coins = v.pending, dust = v.dust?.pending ?: 0L, readIn = v.readIn, following = v.following != null)
     if (model.newWords.isNotEmpty()) NewWordsSection()
     val dust = v.dust
-    if (dust != null) DustSection(dust) else NoDustSection()
+    if (dust != null && v.served.dust == false) {
+        NotServedSection(title = "DUST", text = "This server does not serve mod-dust: no Dust is read, and no fee can be paid.", id = "dust-not-served")
+    } else if (dust != null) {
+        DustSection(dust)
+    } else {
+        NoDustSection()
+    }
     if (model.error.isNotEmpty() || model.notice.isNotEmpty()) {
         FormSection {
             if (model.error.isNotEmpty()) Message(model.error, onBlue = true)
@@ -137,6 +148,19 @@ private fun walletSections(s: WalletState) {
         }
     }
     TokensSection(v)
+    UnshieldedSection(v)
+}
+
+/** In place of a part the server does not serve: its name and what follows from its absence. */
+@Composable
+fun NotServedSection(title: String, text: String, id: String) {
+    FormSection {
+        Column(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, style = Fonts.caption.weight(FontWeight.SemiBold), color = dim)
+            Text("Unavailable", style = Fonts.title3.weight(FontWeight.SemiBold))
+            Text(text, Modifier.testTag(id), style = Fonts.footnote)
+        }
+    }
 }
 
 /**
@@ -616,7 +640,15 @@ fun TokensSection(view: WalletView) {
     val types = view.coins.map { it.type }.distinct()
     val unreadSpends = view.coins.any { it.spent && it.spentHeight == null }
     FormSection(header = { Text("Shielded tokens", style = Fonts.headline, color = Color.White) }) {
-        if (types.isEmpty()) {
+        if (view.served.shielded == false) {
+            Text("Unavailable", style = Fonts.title3.weight(FontWeight.SemiBold))
+            Text(
+                "This server does not serve mod-shielded.",
+                Modifier.testTag("shielded-not-served"),
+                style = Fonts.footnote,
+                color = Color.White.copy(alpha = 0.8f),
+            )
+        } else if (types.isEmpty()) {
             Text(
                 "No shielded coin found${if (view.shieldedHeight == null) " yet" else ""}.",
                 Modifier.testTag("no-coins"),
@@ -685,3 +717,160 @@ private fun coinRow(c: CoinView, decimals: Int) {
         PairRow(name = "Commitment", value = c.commitment, mono = true, long = true)
     }
 }
+
+/**
+ * The unshielded tokens (the web wallet's `unshieldedCard`), behind a switch the web wallet does not have: a read of them
+ * names the wallet's unshielded address to the server. They are read from the first sync until the switch turns that
+ * off, and the section says what the server learns. With it on: one row a token type with its balance (the sum of the
+ * outputs with no spent height) and its outputs on a tap, an output's other figures on a tap; in place of the rows, that
+ * the server does not serve them or that the last read failed. A wallet opened from a Zswap seed has no unshielded key,
+ * and no switch.
+ */
+@Composable
+fun UnshieldedSection(view: WalletView) {
+    val model = LocalModel.current
+    FormSection(header = { Text("Unshielded tokens", style = Fonts.headline, color = Color.White) }) {
+        if (view.addresses.unshielded == null) {
+            Text(
+                "This wallet has no unshielded key: it was opened from a Zswap seed, which holds shielded keys only.",
+                Modifier.testTag("no-unshielded-key"),
+                style = Fonts.footnote,
+            )
+        } else {
+            ToggleRow(
+                checked = model.config.unshielded,
+                onCheckedChange = { on -> model.launch { setUnshielded(on) } },
+                tag = "unshielded-switch",
+                enabled = !model.running,
+            ) {
+                Text("Read unshielded tokens")
+            }
+            val u = view.unshielded
+            if (!model.config.unshielded) {
+                Text(
+                    "Off: nothing is asked about them. Turned on, each read names this wallet's unshielded address to the server " +
+                        "${view.server}, in the clear: the server learns that this device holds that address. The address and its outputs are " +
+                        "public on chain. Nothing of the shielded tokens or the Dust is in those requests.",
+                    Modifier.testTag("unshielded-off"),
+                    style = Fonts.footnote,
+                    color = Color.White.copy(alpha = 0.8f),
+                )
+            } else if (u != null) {
+                unshieldedRows(view, u)
+            }
+        }
+    }
+}
+
+@Composable
+private fun unshieldedRows(view: WalletView, u: UnshieldedView) {
+    val types = u.outputs.map { it.type }.distinct()
+    val height = u.height
+    val problem = u.problem
+    if (u.served == false) {
+        Text(
+            "This server does not serve unshielded tokens (its module mod-unshielded answers not found). The shielded tokens and the Dust " +
+                "are not affected.${if (u.outputs.isEmpty()) "" else " The outputs below are what an earlier read held."}",
+            Modifier.testTag("unshielded-not-served"),
+            style = Fonts.footnote,
+        )
+    } else if (problem != null) {
+        Message(
+            "The unshielded outputs could not be read: $problem${height?.let { ". The outputs below are of height ${int(it)}" } ?: ""}.",
+            onBlue = true,
+            place = "unshielded",
+        )
+    } else if (height == null) {
+        Text("Not read yet: a sync reads them.", Modifier.testTag("unshielded-not-read"), style = Fonts.footnote, color = Color.White.copy(alpha = 0.8f))
+    }
+    if (height != null && types.isEmpty() && u.served != false) {
+        Text(
+            "No unshielded output of this wallet's address at height ${int(height)}.",
+            Modifier.testTag("no-outputs"),
+            style = Fonts.callout,
+            color = Color.White.copy(alpha = 0.8f),
+        )
+    }
+    for (type in types) unshieldedTokenRow(u, type)
+    if (u.served != false && problem == null && height != null) {
+        // The last read that passed, and the height the rows are at now (frames may have moved it since).
+        Text(lastRead(u, height), Modifier.testTag("unshielded-wallet-read"), style = Fonts.caption, color = dim)
+    }
+    if (u.served == true && u.topic == UnshieldedTopicState.refused) {
+        Text(
+            "The server refused the topic of new outputs: they are read again about every 10 seconds, and at each sync.",
+            Modifier.testTag("unshielded-topic-refused"),
+            style = Fonts.footnote,
+            color = Color.White.copy(alpha = 0.8f),
+        )
+    }
+    Text(
+        "On: the server ${view.server} is asked for this wallet's unshielded address, in the clear.",
+        Modifier.testTag("unshielded-on"),
+        style = Fonts.caption,
+        color = dim,
+    )
+}
+
+/**
+ * "Read at 12:00:00 UTC, at height N", or that the rows came from an earlier session; and whether new heights keep them
+ * current.
+ */
+private fun lastRead(u: UnshieldedView, height: Long): String {
+    val read = u.lastRead
+    var out = read?.let { "Read at ${clockOf(it.at)} UTC, at height ${int(it.read.height)}." }
+        ?: "Held from an earlier session, at height ${int(height)}; not read yet in this one."
+    if (read != null && height != read.read.height) out += " Now at height ${int(height)}."
+    if (u.inStep) out += " New heights keep them current."
+    return out
+}
+
+@Composable
+private fun unshieldedTokenRow(u: UnshieldedView, type: String) {
+    val t = unshieldedTokenOf(type)
+    val outputs = u.outputs.filter { it.type == type }
+    val unspent = outputs.filter { !it.spent }
+    val pending = unspent.filter { it.sentIn != null }
+    val balance = u.balances.firstOrNull { it.type == type }?.value ?: "0"
+    Fold(key = "u:$type", tag = "unshielded-token-${t.symbol}", label = {
+        Row(Modifier.padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(t.symbol, style = Fonts.headline)
+                Text(
+                    "${plural(unspent.size, "output")}${if (outputs.size > unspent.size) ", ${int(outputs.size - unspent.size)} spent" else ""}" +
+                        (if (pending.isEmpty()) "" else ", ${int(pending.size)} sent and not seen yet"),
+                    style = Fonts.caption,
+                    color = dim,
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            FittingText(units(balance, t.decimals), Fonts.title3.weight(FontWeight.SemiBold).digits(), minScale = 0.6f)
+        }
+    }) {
+        for (o in outputs) unshieldedOutputRow(o, t.decimals)
+        PairRow(name = "Token type", value = type, mono = true, long = true)
+    }
+}
+
+@Composable
+private fun unshieldedOutputRow(o: UnshieldedOutputView, decimals: Int) {
+    Fold(key = "output:${o.key}", tag = "output-${o.key}", label = {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(units(o.value, decimals), Modifier.weight(1f), style = Fonts.callout.digits())
+            when {
+                o.spent -> Badge("spent")
+                o.sentIn != null -> Badge("sent, not seen yet", Tone.warning)
+                else -> Badge("unspent", Tone.success)
+            }
+        }
+    }) {
+        PairRow(name = "Created at", value = "height ${int(o.height)}, transaction ${int(o.txIndex)}")
+        o.blockTime?.let { PairRow(name = "Block time", value = "${it.take(19).replace("T", " ")} UTC") }
+        o.spentHeight?.let { PairRow(name = "Spent at", value = "height ${int(it)}, transaction ${o.spentTransaction?.let { n -> int(n) } ?: "0"}") }
+        PairRow(name = "Output", value = "number ${int(o.outputNo)} of the intent")
+        PairRow(name = "Intent hash", value = o.intentHash, mono = true, long = true)
+    }
+}
+
+/** What names the output: its intent's hash and its number in it. */
+val UnshieldedOutputView.key: String get() = "$intentHash/$outputNo"

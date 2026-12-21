@@ -7,7 +7,9 @@
 // server's height, every file as of it), about every 10 seconds; the WebSocket back (a missed height): one update, the
 // same, then nothing again. What a wallet's scan finds is read after the delay with a sync's requests: `TopicTests`
 // checks that against a stand-in module. The stand-in's log, marked at each change (`OUT/stand-in.jsonl`), is the
-// record; what the test counted goes to `CHECKS/sc006.txt`.
+// record; what the test counted goes to `CHECKS/sc006.txt`. The wallet reads its unshielded tokens from the first sync:
+// while the socket is down and when it is back, it also reads the changes of its unshielded address
+// (`/unshielded/changes`), a public read by address, counted apart from the files.
 //
 // The iOS test sleeps while the app runs in its own process; here the app runs while the test lets it (`idle`), for the
 // same real time.
@@ -36,6 +38,7 @@ class NoRequestUITests : WalletUITest() {
             assertTrue(status.label, waitFor(90.0, following))
             val files = { received(match = fileRoutes) }
             val manifests = { received(match = manifestRoutes) }
+            val unshieldedChanges = { received(match = "^/unshielded/changes\\?") }
 
             // In step: a minute, heights applied from the topic, no request.
             idle(3.0)
@@ -52,26 +55,33 @@ class NoRequestUITests : WalletUITest() {
             control("mark", body = "SC-006: the WebSocket cut, 60 s")
             val cutAll = received("/")
             val cutFiles = files()
+            val cutUnshielded = unshieldedChanges()
             control("socket", body = """{"open":false}""")
             assertTrue(status.label, waitFor(20.0) { status.label.endsWith("reading the files' tails") })
             idle(60.0)
             val sentCut = received("/") - cutAll
             val filesCut = files() - cutFiles
+            val unshieldedCut = unshieldedChanges() - cutUnshielded
             assertTrue("tail reads while the socket is down", filesCut > 0)
-            assertEquals("only the files: no manifest, mask or call", filesCut, sentCut)
+            assertEquals("only the files and the unshielded changes: no manifest, mask or call", filesCut + unshieldedCut, sentCut)
 
             // Back: every file as of the server's height, which puts them in step, then nothing.
             control("mark", body = "SC-006: the WebSocket back")
             val backAll = received("/")
             val backManifests = manifests()
             val filesAfterCut = files()
+            val unshieldedAfterCut = unshieldedChanges()
             control("socket", body = """{"open":true}""")
             assertTrue(status.label, waitFor(60.0, following))
             idle(5.0)
             val sentBack = received("/") - backAll
             val manifestsBack = manifests() - backManifests
             assertEquals("no manifest: the files are in step at the height they were read as of", 0, manifestsBack)
-            assertEquals("back: the files alone, no manifest, mask or call", files() - filesAfterCut, sentBack)
+            assertEquals(
+                "back: the files and the unshielded changes alone, no manifest, mask or call",
+                files() - filesAfterCut + unshieldedChanges() - unshieldedAfterCut,
+                sentBack,
+            )
             control("mark", body = "SC-006: in step again, 30 s")
             val again = received("/")
             idle(30.0)
@@ -86,7 +96,8 @@ class NoRequestUITests : WalletUITest() {
             revealSection("last-update")
             assertFalse(check.label, check.label.contains("read privately"))
             val counted = "in step 60 s: $sentInStep requests, heights $heightBefore → $heightAfter\tcut 60 s: $sentCut requests, $filesCut of " +
-                "them files'\tback: $sentBack requests, $manifestsBack manifests\tin step again 30 s: $sentAgain\t${check.label}"
+                "them files', $unshieldedCut unshielded changes\tback: $sentBack requests, $manifestsBack manifests\tin step again 30 s: " +
+                "$sentAgain\t${check.label}"
             record("sc006.txt", counted)
             println("SYNC SC-006 ${counted.replace("\t", "; ")}")
         } finally {

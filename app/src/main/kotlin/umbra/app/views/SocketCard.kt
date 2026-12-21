@@ -27,6 +27,8 @@ import androidx.compose.ui.unit.dp
 import umbra.wallet.SocketFrameView
 import umbra.wallet.SocketState
 import umbra.wallet.SocketView
+import umbra.wallet.UnshieldedTopicState
+import umbra.wallet.unshieldedTopic
 
 /** How many frames the card lists; the rest are in the sheet its button opens. */
 const val framesShown = 4
@@ -93,6 +95,18 @@ fun SocketCard(
                     value = if (k.inStep) "in step: the next height applies" else "out of step: an update reads them as of one height",
                     valueID = "socket-files",
                 )
+                if (model.view?.unshielded != null) {
+                    val topic = when (k.unshieldedTopic) {
+                        UnshieldedTopicState.subscribed -> "topic subscribed"
+                        UnshieldedTopicState.refused -> "topic refused"
+                        else -> "topic not subscribed"
+                    }
+                    PairRow(
+                        name = "Unshielded outputs",
+                        value = "$topic, at height ${k.unshieldedHeight?.let { int(it) } ?: "–"}",
+                        valueID = "socket-unshielded",
+                    )
+                }
                 PairRow(name = "Gaps", value = int(k.gaps), valueID = "socket-gaps")
                 PairRow(name = "Updates while down, to get in step", value = "${int(k.tailReads)}, ${int(k.steps)}", valueID = "socket-checks")
                 PairRow(
@@ -147,9 +161,11 @@ fun FrameRow(frame: SocketFrameView) {
     val scheme = LocalScheme.current
     val outcomes = frame.messages.map { it.outcome.rawValue }.distinct()
     val cells = frame.messages.flatMap { m ->
-        val topic = m.topic.removeSuffix(".generations")
+        // The unshielded topic's entries are rows, not bytes of a file.
+        val rows = m.topic == unshieldedTopic
+        val topic = if (rows) "unshielded" else m.topic.removeSuffix(".generations")
         listOf("$topic: result" to m.outcome.rawValue) +
-            m.entries.map { (name, size) -> "$topic: $name" to (if (size == 0L) "empty" else bytes(size)) }
+            m.entries.map { (name, size) -> "$topic: $name" to (if (rows) plural(size, "row") else if (size == 0L) "empty" else bytes(size)) }
     }
     Fold(key = "frame:${frame.at}", tag = "frame-row", label = {
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {

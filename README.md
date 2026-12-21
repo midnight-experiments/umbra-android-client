@@ -18,6 +18,7 @@ the device. It is the iOS wallet ([umbra-ios-client](https://github.com/midnight
 |---|---|
 | Create or restore | 24 new words shown once, or a wallet restored from its mnemonic (12 to 24 words) or a 32-byte Zswap seed in hex. The words are hidden as dots until the eye shows them, and are kept encrypted with a key of the Android Keystore only |
 | Private sync | Shielded tokens and Dust synced from an UmbraDB server, every file read at one block height; new heights followed over the server's WebSocket |
+| Unshielded tokens | NIGHT and other unshielded tokens, read by the wallet's unshielded address and followed over the same WebSocket. On from the first sync, until the switch of the Wallet screen's Unshielded tokens section turns it off: a read names that address to the server |
 | Receive | The shielded, unshielded and Dust addresses, each with Copy |
 | Send | A shielded token to a shielded address, typed or picked from the address book; reviewed, proved on the device and submitted to a Midnight node |
 | Details | Each sync phase by phase with every request the server received, the WebSocket, the scan, the ledger parameters, the transfers sent, the prover |
@@ -69,6 +70,13 @@ adb shell am start -n local.umbradb.pirwallet/umbra.app.MainActivity
 | Midnight node | `wss://preprod-rpc.zkdojo.com` |
 | Proving material | `https://srs.midnight.network/` |
 
+**The server's revision**: the app asks UmbraDB's routes and topics by area, as UmbraDB serves them from `07fe2633`
+on: `/shielded/…`, `/dust/…`, `/unshielded/…`, `/chain/parameters`, and the topics `shielded.generations`,
+`dust.generations` and `unshielded.changes`. A server that does not serve one of the three modules answers its routes
+`404`: the app shows that part as not served and syncs the others. An earlier server, which named the routes by module
+(`/mod-shielded/…`, `mod-shielded.generations`), answers every one of them `404`, so each part shows as not served and
+nothing is synced from it.
+
 A server of one's own is typed in Config, or set as a build's default (`UMBRA_DEFAULT_SERVER` and `UMBRA_DEFAULT_NODE`,
 as Gradle properties or in the environment). Plain HTTP and WebSocket are allowed to local addresses only: loopback, the
 emulator's host `10.0.2.2` (where the emulator reaches the computer it runs on), private and link-local networks, and
@@ -89,11 +97,25 @@ A sync reads every file at one block height T. The server answers three kinds of
   encrypted requests the server cannot read, the wallet's own padded with dummies to a count Config sets.
 - **The WebSocket** of new heights, the same two topics for every wallet.
 
-What the server learns: the address and times of the requests, the heights read, how far into each file the wallet
-already held (at a first sync with a start date, about that date), and how many requests each PIR call carried (the
-padding hides the exact count, except with `none`). An update between syncs that finds nothing sends no PIR call, so a
-call after an update shows that something was found; Config's delay moves that read later. What it does not learn: the
-wallet's keys and addresses, which coins and records are the wallet's, its balances, and whom it pays.
+What the server learns from the private sync: the address and times of the requests, the heights read, how far into
+each file the wallet already held (at a first sync with a start date, about that date), and how many requests each PIR
+call carried (the padding hides the exact count, except with `none`). An update between syncs that finds nothing sends
+no PIR call, so a call after an update shows that something was found; Config's delay moves that read later. What it
+does not learn: the wallet's keys, its shielded and Dust addresses, which coins and records are the wallet's, its
+shielded and Dust balances, and whom it pays. The unshielded tokens, read beside it, are another matter: the next
+paragraph.
+
+**Unshielded tokens are not read privately.** An unshielded address and its outputs are public on chain, and UmbraDB
+serves them by address: `GET /unshielded/outputs?address=…`, `GET /unshielded/changes?address=…&since=…` and the topic
+`unshielded.changes`, filtered by address, each name the wallet's unshielded address in the clear. The wallet reads
+them from its first sync, until the switch of the Wallet screen's Unshielded tokens section turns that off. While it is
+on, the server learns the wallet's unshielded address in the clear, and with it that the device at this network
+address, making these private-sync requests at these times, holds that address and its public outputs. It learns
+nothing more of the shielded tokens or the Dust: none of them is in those requests. A wallet created or restored names
+its unshielded address at its first sync, before the switch can be reached. Turned off, the wallet asks nothing about
+the address from then on, and no request names any address of the wallet; the server keeps what it learned. The switch
+stays as it is set over Restore Default Settings and a move to another server at Save Changes; Logout puts it back on,
+so the next wallet opened reads its unshielded tokens from its first sync.
 
 The wallet's secret (its mnemonic or Zswap seed) is kept in one file of the app's no-backup folder, encrypted with an
 AES-256 key that the device's Android Keystore holds and never gives out, usable only while the device is unlocked
@@ -125,9 +147,11 @@ and Sync), and Restore Default Settings brings the defaults back. Nothing in the
 | Follow new heights | On | The server's WebSocket of new heights, while the app is in the foreground |
 | Read what is found after N blocks | 0 | The delay before an update reads privately what it found; 0 reads it at once |
 
-The scan of the commitments file runs on the CPU's cores. The prover's thread count is set in Details, Prover. Logout,
-in Config under the wallet's identifier, asks first, stops what runs, and deletes the wallet's key and everything synced
-for it; the settings stay.
+Whether the wallet reads its unshielded tokens is set on the Wallet screen, on by default, and saved with these
+settings; Restore Default Settings and a move to another server leave it as it is, and Logout puts it back on. The scan
+of the commitments file runs on the CPU's cores. The prover's thread count is set in Details, Prover. Logout, in Config
+under the wallet's identifier, asks first, stops what runs, and deletes the wallet's key and everything synced for it;
+the settings stay.
 
 ## How it is built
 
@@ -140,9 +164,9 @@ Two Gradle modules (Android Gradle plugin 8.7.3, Kotlin 2.0.21, compileSdk 35, m
     and the prover.
   - **`umbra.client`**: UmbraDB's private-sync client library: the table layout, the manifest, the record formats, the
     date map, the Merkle paths, the IPIR+SP sizes.
-  - **`umbra.wallet`**: the wallet: the shielded and Dust syncs, the following of new heights, storage, the transfer,
-    the node's client and the prover. `scripts/umbra-sync.sh` runs one sync of a wallet on the Mac's JVM and writes its
-    reading as JSON, as the iOS wallet's `umbra-sync` does.
+  - **`umbra.wallet`**: the wallet: the shielded and Dust syncs, the unshielded outputs, the following of new heights,
+    storage, the transfer, the node's client and the prover. `scripts/umbra-sync.sh` runs one sync of a wallet on the
+    Mac's JVM and writes its reading as JSON, as the iOS wallet's `umbra-sync` does.
 - **`app`**: the Compose screens, the Keystore store, the configuration and the transfer's model, over `wallet`.
 
 | Path | What |

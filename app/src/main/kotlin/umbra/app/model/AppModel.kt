@@ -272,7 +272,12 @@ class AppModel(context: Context) {
             } catch (e: Exception) {
                 error = message(e)
                 return
-            } ?: return
+            }
+            if (secret == null) {
+                // No wallet to open: a choice to stop reading unshielded tokens was that wallet's, and ends with it.
+                turnUnshieldedBackOn()
+                return
+            }
             openWallet(secret, keep = false)
         } finally {
             launched = true
@@ -490,6 +495,9 @@ class AppModel(context: Context) {
         }
         error = problems.joinToString(" ")
         state = null
+        // A choice to stop reading unshielded tokens was this wallet's: the next one opened reads them from its first
+        // sync, until its own switch turns that off. Set once this wallet is closed, so nothing of it reads them.
+        turnUnshieldedBackOn()
         busy = ""
         phases = emptyList()
         progress = null
@@ -617,6 +625,7 @@ class AppModel(context: Context) {
             return
         }
         error = ""
+        // The Wallet screen's switch is the user's: a move to another server keeps it as it is.
         config = draft
         config.save()
         notice = ""
@@ -635,8 +644,62 @@ class AppModel(context: Context) {
         notice = "Saved and synced."
     }
 
+    /**
+     * The switch of the Wallet screen's Unshielded tokens section: whether the wallet reads its unshielded outputs, which
+     * names its unshielded address to the server. It is saved at once, whatever Config's fields hold unsaved; the open
+     * wallet is opened again over the same store with the keys it holds (what it synced, its transfers and their marks
+     * kept, on the device or in memory), and syncs: turned on, that sync is its first read. When the wallet cannot be
+     * opened again, the switch goes back, so it never shows off while the wallet still reads.
+     */
+    suspend fun setUnshielded(on: Boolean) {
+        if (config.unshielded == on || running) return
+        config = config.copy(unshielded = on)
+        draft = draft.copy(unshielded = on)
+        config.save()
+        notice = ""
+        val s = state ?: return
+        val c = config
+        val mine = session
+        val moved = run(
+            if (on) "Reading the unshielded tokens…" else "Applying the configuration…",
+            WalletRequest.configure(server = s.view.server, options = c.walletOptions, persist = c.persist, sameStore = true),
+            mine,
+        )
+        if (!moved) {
+            if (mine == session) {
+                config = config.copy(unshielded = !on)
+                draft = draft.copy(unshielded = !on)
+                config.save()
+            }
+            return
+        }
+        if (!run("Syncing…", WalletRequest.sync, mine)) return
+        if (c.follow && backgroundedAt != null) {
+            // In the background now: following starts on return, as at an opening. The wallet opened again had no socket
+            // to stop on leaving, and an Android process runs on in the background, where its socket would stay open.
+            if (session == mine && state != null) resumeFollowing = true
+        } else {
+            run("", if (c.follow) WalletRequest.follow else WalletRequest.unfollow, mine)
+        }
+    }
+
+    /**
+     * The switch back on, saved, as it is for a new wallet: the next wallet opened reads its unshielded tokens from its
+     * first sync.
+     */
+    private fun turnUnshieldedBackOn() {
+        if (config.unshielded && draft.unshielded) return
+        config = config.copy(unshielded = true)
+        draft = draft.copy(unshielded = true)
+        config.save()
+    }
+
+    /**
+     * Config's defaults. The Wallet screen's switch to read unshielded tokens is not one of Config's settings: it stays as
+     * it is, here and at a move to another server at Save Changes, so it always says what the open wallet does.
+     */
     fun restoreDefaults() {
-        config = AppConfig.defaults
+        config = AppConfig.defaults.copy(unshielded = config.unshielded)
         draft = config
         config.save()
         notice = "Default settings restored; an open wallet takes them at Save Changes and Sync."
@@ -755,9 +818,11 @@ class AppModel(context: Context) {
     /**
      * Whether the open wallet has nothing synced yet: after it is opened, after Full Sync's drop, or after a move to
      * a server or a configuration whose storage holds nothing. The Wallet screen shows the first sync then, not
-     * balances of nothing.
+     * balances of nothing. The unshielded rows count as something synced: a first sync whose shielded half failed still
+     * shows them.
      */
-    val nothingSynced: Boolean get() = state?.let { it.view.shieldedHeight == null } ?: false
+    val nothingSynced: Boolean
+        get() = state?.let { it.view.shieldedHeight == null && it.view.served.shielded != false && it.view.unshielded?.height == null } ?: false
 }
 
 /**

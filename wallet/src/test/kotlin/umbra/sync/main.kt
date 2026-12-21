@@ -5,6 +5,7 @@
 //   umbra-sync [--server URL] [--env NAME] [--syncs N] [--history] [--out FILE] [--genesis HEX|any]
 //              [--start-date YYYY-MM-DD] [--calls N] [--padding full|pad8|pad4|pow2|none] [--short] [--no-dust]
 //              [--storage DIR] [--scan cpu] [--scan-threads N] [--at TIME]
+//              [--network NAME] [--unshielded] [--follow SECONDS]
 //              [--draft auto|TYPE:AMOUNT]… [--to ADDRESS] [--now SECONDS] [--draft-out FILE]
 //
 // It is run by `scripts/umbra-sync.sh`. The mnemonic is read from the environment variable `--env` names
@@ -12,6 +13,11 @@
 // storage is in memory, so each run starts from nothing, unless `--storage` names a folder (files and one JSON state
 // file, nothing secret), from which a second run syncs incrementally. A wallet opened from a mnemonic syncs Dust unless
 // `--no-dust` is given.
+//
+// `--unshielded` reads the wallet's unshielded outputs too (`/unshielded/outputs`, `/unshielded/changes`): the requests
+// name the wallet's unshielded address, so it is off unless asked for, as in the app. `--network` is the network of the
+// wallet's addresses (`preprod` by default; `preview` against a Preview server, which refuses another network's
+// address). `--follow SECONDS` then follows the topics for that long, as the app does, and prints what the socket saw.
 //
 // `--scan` (not in `headless-sync.ts`) is where the commitments file is scanned: `cpu`, on the CPU's threads, the only
 // scan here and the default (the iOS wallet's default, `metal`, is its Mac's GPU scan, which this build does not have:
@@ -38,15 +44,20 @@ import java.time.format.DateTimeParseException
 import java.util.Locale
 import kotlin.system.exitProcess
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import umbra.client.Bytes
 import umbra.client.JSONNumber
 import umbra.client.JSONValue
 import umbra.wallet.CoreScanner
 import umbra.wallet.FileStorage
+import umbra.wallet.Follow
 import umbra.wallet.MemoryStorage
 import umbra.wallet.Padding
+import umbra.wallet.SocketView
 import umbra.wallet.Storage
 import umbra.wallet.SyncReport
 import umbra.wallet.Wallet
@@ -87,6 +98,9 @@ class Options {
     var to: String? = null
     var now: ULong? = null
     var draftOut: String? = null
+    var network = "preprod"
+    var unshielded = false
+    var follow = 0L
 }
 
 /** Writes `message` to the standard error and exits with 2. */
@@ -147,6 +161,9 @@ fun parse(arguments: List<String>): Options {
             "--to" -> o.to = value(a)
             "--now" -> o.now = value(a).toULongOrNull() ?: fail("--now is seconds since 1970")
             "--draft-out" -> o.draftOut = value(a)
+            "--network" -> o.network = value(a)
+            "--unshielded" -> o.unshielded = true
+            "--follow" -> o.follow = number(a)
             else -> fail("unknown option $a")
         }
         i += 1
@@ -186,8 +203,39 @@ fun printReport(report: SyncReport) {
     System.out.flush()
 }
 
+/**
+ * The owner of the follower for `--follow`: it runs the work the follower asks for, one piece at a time, in `scope`
+ * (`runBlocking`'s one thread, where the follower's events run too: the Swift's actor), and at the end waits for the
+ * piece under way before the final view.
+ */
+class FollowOwner(val wallet: Wallet, val follow: Follow, private val scope: CoroutineScope) {
+    var works = 0L
+        private set
+    private var busy = false
+
+    suspend fun run() {
+        follow.run(due = { scope.launch { work() } }, changed = {})
+    }
+
+    suspend fun work() {
+        while (busy) delay(50)
+        busy = true
+        works += 1
+        follow.work()
+        busy = false
+    }
+
+    fun view(): SocketView = follow.socketView
+
+    /** Stops following, then waits for the work under way: a piece asked for after the stop does nothing. */
+    suspend fun stop() {
+        wallet.stopFollowing()
+        while (busy) delay(50)
+    }
+}
+
 suspend fun run(options: Options, secret: String): Int {
-    var walletOptions = WalletOptions(dust = !options.noDust)
+    var walletOptions = WalletOptions(dust = !options.noDust, network = options.network, unshielded = options.unshielded)
     var at: Long? = null
     options.at?.let { text ->
         at = text.toLongOrNull() ?: try {
@@ -238,6 +286,22 @@ suspend fun run(options: Options, secret: String): Int {
         printReport(report)
         failed = failed || report.error != null
     }
+    var followed = ""
+    if (options.follow > 0 && !failed) {
+        coroutineScope {
+            val owner = FollowOwner(wallet, wallet.follow(), this)
+            val loop = launch { owner.run() }
+            delay(options.follow * 1000)
+            val socket = owner.view()
+            val works = owner.works
+            owner.stop()
+            loop.join()
+            followed = "\nfollowed for ${options.follow} s: ${socket.frames} frames, ${socket.gaps} gaps, ${socket.tailReads} updates while down, " +
+                "${socket.steps} to get in step, $works pieces of work, ${wallet.unshieldedReads} reads of the unshielded routes; heights " +
+                "${socket.shieldedHeight?.toString() ?: "-"}/${socket.dustHeight?.toString() ?: "-"}/" +
+                "${socket.unshieldedHeight?.toString() ?: "-"}, unshielded topic ${socket.unshieldedTopic.rawValue}\n"
+        }
+    }
     val view: WalletView = try {
         at?.let { wallet.view(at = it) } ?: wallet.view()
     } catch (e: CancellationException) {
@@ -245,16 +309,37 @@ suspend fun run(options: Options, secret: String): Int {
     } catch (e: Exception) {
         fail("the view could not be made: ${describeError(e)}")
     }
-    val out = StringBuilder(
-        "\nshielded at height ${view.shieldedHeight?.toString() ?: "null"}: ${view.coins.size} coins " +
-            "(${view.coins.count { it.spent }} spent), ${view.pending} candidates pending\n",
-    )
+    val out = StringBuilder(followed)
+    if (view.served.shielded == false) {
+        out.append("\nshielded: unavailable, the server does not serve mod-shielded\n")
+    } else {
+        out.append(
+            "\nshielded at height ${view.shieldedHeight?.toString() ?: "null"}: ${view.coins.size} coins " +
+                "(${view.coins.count { it.spent }} spent), ${view.pending} candidates pending\n",
+        )
+    }
     for (b in view.balances) out.append("  ${b.type}  ${b.value}\n")
     view.dust?.let { d ->
-        out.append(
-            "dust at height ${d.height?.toString() ?: "null"}: ${d.chains.size} chains, balance ${d.balance} specks at ${d.at}, " +
-                "${d.pending} candidates pending\n",
-        )
+        if (view.served.dust == false) {
+            out.append("dust: unavailable, the server does not serve mod-dust\n")
+        } else {
+            out.append(
+                "dust at height ${d.height?.toString() ?: "null"}: ${d.chains.size} chains, balance ${d.balance} specks at ${d.at}, " +
+                    "${d.pending} candidates pending\n",
+            )
+        }
+    }
+    // The web wallet's line (`scripts/headless-sync.ts`), so the two outputs compare.
+    view.unshielded?.let { u ->
+        if (u.served == false) {
+            out.append("unshielded: the server does not serve mod-unshielded\n")
+        } else {
+            out.append(
+                "unshielded at height ${u.height?.toString() ?: "null"}: ${u.outputs.size} outputs (${u.outputs.count { it.spent }} spent), " +
+                    "topic ${u.topic.rawValue}${u.problem?.let { "  FAILED: $it" } ?: ""}\n",
+            )
+        }
+        for (b in u.balances) out.append("  ${b.type}  ${b.value}\n")
     }
     options.out?.let { path ->
         val file = File(path)

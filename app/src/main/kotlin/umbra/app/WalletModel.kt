@@ -71,6 +71,7 @@ import umbra.wallet.Scanner
 import umbra.wallet.SocketView
 import umbra.wallet.Storage
 import umbra.wallet.SyncReport
+import umbra.wallet.UnshieldedView
 import umbra.wallet.Wallet
 import umbra.wallet.WalletOptions
 import umbra.wallet.WalletView
@@ -92,8 +93,12 @@ sealed class WalletRequest {
         override fun toString(): String = "open(server=$server)"
     }
 
-    /** Moves the open wallet to another server or other options, with the keys it holds: no secret is given again. */
-    class configure(val server: String, val options: WalletOptions, val persist: Boolean) : WalletRequest() {
+    /**
+     * Moves the open wallet to another server or other options, with the keys it holds: no secret is given again.
+     * `sameStore`: over the store the open wallet uses (the Wallet screen's unshielded switch), so what it holds stays
+     * even when nothing is kept on the device; otherwise over a store of `persist`'s kind, as at an open.
+     */
+    class configure(val server: String, val options: WalletOptions, val persist: Boolean, val sameStore: Boolean = false) : WalletRequest() {
         override fun toString(): String = "configure(server=$server)"
     }
 
@@ -235,10 +240,18 @@ class LiveWallet(val wallet: Wallet) : OpenWallet {
 }
 
 /**
- * The same view with the following's status and the socket's record replaced; every other field kept (the delay and
- * the blocks left before a private read, the transfers sent among them).
+ * The same view with the following's status and the socket's record replaced, and the unshielded topic's state with
+ * them; every other field kept (the delay and the blocks left before a private read, the transfers sent, the modules
+ * served among them).
  */
-fun WalletView.with(following: FollowingStatus?, socket: SocketView?): WalletView = copy(following = following, socket = socket)
+fun WalletView.with(following: FollowingStatus?, socket: SocketView?): WalletView =
+    copy(following = following, socket = socket, unshielded = unshielded?.with(socket = socket))
+
+/**
+ * The same view with the topic's state of a later moment of the socket; nothing else changes while the wallet's view is
+ * not read.
+ */
+fun UnshieldedView.with(socket: SocketView?): UnshieldedView = if (socket == null) this else copy(topic = socket.unshieldedTopic)
 
 class ModelError(val description: String) : Exception(description) {
     override fun toString(): String = description
@@ -283,6 +296,9 @@ class WalletModel(
 
     /** The stores of the wallets opened since the last Logout, which Logout closes before it deletes what they held. */
     private val stores = ArrayList<ClosableStorage>()
+
+    /** The store the open wallet uses. */
+    private var openStore: Storage? = null
 
     /** The last state made, for the socket's record to be laid over while the wallet's view is not read. */
     private var last: WalletState? = null
@@ -382,27 +398,34 @@ class WalletModel(
             is WalletRequest.open -> {
                 stopFollowing()
                 wallet = null
+                openStore = null
                 // Refused before anything is derived (the Rust library checks it again before it derives).
                 if (!secretOpensWallet(request.secret)) throw ModelError(invalidSecretMessage)
                 checkAddress(request.server)
                 if (fixture) {
                     // The transfer fixture keeps what it holds as a live wallet does.
-                    val opened = Fixtures.openWallet(server = request.server, options = request.options) { storage(request.persist) }
+                    val store = storage(request.persist)
+                    val opened = Fixtures.openWallet(server = request.server, options = request.options) { store }
                     if (opened != null) {
                         wallet = opened
+                        openStore = store
                         return state()
                     }
                 }
+                val store = storage(request.persist)
                 wallet = LiveWallet(
-                    Wallet.open(server = request.server, secret = request.secret, options = request.options, storage = storage(request.persist), scanner = cpu),
+                    Wallet.open(server = request.server, secret = request.secret, options = request.options, storage = store, scanner = cpu),
                 )
+                openStore = store
                 return state()
             }
             is WalletRequest.configure -> {
                 val open = wallet ?: throw ModelError("no wallet is open")
                 checkAddress(request.server)
                 stopFollowing()
-                wallet = open.moved(server = request.server, options = request.options, storage = storage(request.persist), scanner = cpu)
+                val store = if (request.sameStore) openStore ?: storage(request.persist) else storage(request.persist)
+                wallet = open.moved(server = request.server, options = request.options, storage = store, scanner = cpu)
+                openStore = store
                 return state()
             }
             WalletRequest.sync -> {
@@ -436,6 +459,7 @@ class WalletModel(
             WalletRequest.close -> {
                 stopFollowing()
                 wallet = null
+                openStore = null
                 return null
             }
             is WalletRequest.forget -> {
@@ -471,6 +495,7 @@ class WalletModel(
         generation += 1
         for (store in stores) store.close()
         stores.clear()
+        openStore = null
         stopFollowing()
         for (cancel in running.values.toList()) cancel()
         running.clear()

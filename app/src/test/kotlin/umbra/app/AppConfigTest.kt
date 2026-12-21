@@ -1,6 +1,7 @@
 // The configuration (`AppConfig.kt`): its defaults from the build, the JSON it keeps under the iOS app's key (the iOS
 // app's fields, and Android's prover setting under the web wallet's names), how a saved configuration is read over the
-// defaults, the proof server in use, and the wallet's options it gives.
+// defaults (the Wallet screen's unshielded switch on for one saved before the switch existed), the proof server in use,
+// and the wallet's options it gives.
 
 package umbra.app
 
@@ -33,6 +34,7 @@ class AppConfigTest {
         assertTrue(d.follow)
         assertEquals(0, d.delay)
         assertEquals(MaterialStore.defaultSource, d.materialSource)
+        assertTrue("unshielded tokens read from the first sync", d.unshielded)
         assertEquals("in this app", AppConfig.provingInApp, d.proving)
         assertEquals("", d.proofServer)
         assertNull(d.proofServerInUse)
@@ -56,7 +58,7 @@ class AppConfigTest {
         val settings = MemorySettings()
         val c = AppConfig.defaults.copy(
             server = "https://server.example", network = "preview", genesis = "ab", startDate = "2026-11-30", padding = "full", persist = false,
-            follow = false, delay = 5, node = "wss://node.example", materialSource = "https://material.example/",
+            follow = false, delay = 5, node = "wss://node.example", materialSource = "https://material.example/", unshielded = false,
             proving = AppConfig.provingAtServer, proofServer = "http://127.0.0.1:6300",
         )
         c.save(settings)
@@ -64,13 +66,14 @@ class AppConfigTest {
         assertEquals(
             setOf(
                 "server", "network", "genesis", "startDate", "padding", "persist", "follow", "delay", "node", "materialSource",
-                "proving", "proofServer",
+                "unshielded", "proving", "proofServer",
             ),
             saved.keys,
         )
         assertEquals(JsonPrimitive("server"), saved["proving"])
         assertEquals(JsonPrimitive(5), saved["delay"])
         assertEquals(JsonPrimitive(false), saved["persist"])
+        assertEquals(JsonPrimitive(false), saved["unshielded"])
         assertEquals(c, AppConfig.load(settings))
         AppConfig.removeSaved(settings)
         assertNull(settings.string(key))
@@ -82,6 +85,10 @@ class AppConfigTest {
         val settings = MemorySettings()
         settings.setString(key, """{"server":"https://other.example","delay":7}""")
         assertEquals(AppConfig.defaults.copy(server = "https://other.example", delay = 7), AppConfig.load(settings))
+        // Saved before the Wallet screen's unshielded switch existed: it loads with the switch on.
+        assertTrue(AppConfig.load(settings).unshielded)
+        settings.setString(key, """{"server":"https://other.example","unshielded":false}""")
+        assertEquals(AppConfig.defaults.copy(server = "https://other.example", unshielded = false), AppConfig.load(settings))
     }
 
     @Test
@@ -114,6 +121,8 @@ class AppConfigTest {
         assertEquals(4L, o.sync.maxCalls)
         assertEquals(3L, o.readDelay)
         assertEquals("wss://node.example", o.node)
+        assertTrue("the Wallet screen's switch, on by default", o.unshielded)
+        assertFalse(c.copy(unshielded = false).walletOptions.unshielded)
         val blank = AppConfig.defaults.copy(genesis = "  ", startDate = "", padding = "unknown", delay = -4, node = " ")
         val b = blank.walletOptions
         assertNull(b.sync.expectedGenesis)

@@ -542,7 +542,8 @@ class OpenChecksUITests : WalletUITest() {
     /**
      * Not following: back within a minute, nothing read; back after more than a minute, an incremental update: the
      * server's height, every file's missing bytes as of it and the scan, and as the public phrase's scan finds nothing, no
-     * manifest, mask or call (every request a file's), and no sync: Details' last update is of the return.
+     * manifest, mask or call (every request a file's, or the unshielded part's, read from the first sync, which no topic
+     * keeps current here), and no sync: Details' last update is of the return.
      */
     @Test
     fun testUpdateOnReturnAfterAMinute() {
@@ -550,8 +551,10 @@ class OpenChecksUITests : WalletUITest() {
         configureStandIn(persist = true, follow = false)
         restore(publicPhrase)
         val files = { receivedMatching(fileRoutes) }
+        val unshieldedReads = { received("/unshielded/") }
         val all = received("/")
         val filesBefore = files()
+        val unshieldedBefore = unshieldedReads()
         control("mark", body = "home, back after 15 s")
         pressHome()
         pause(15.0)
@@ -564,14 +567,22 @@ class OpenChecksUITests : WalletUITest() {
         activate()
         assertTrue("the files' tails on the return", poll(60.0) { files() > filesBefore })
         pause(5.0)
-        assertEquals("nothing found: every request on the return a file's, no manifest, mask or call", received("/") - all, files() - filesBefore)
+        assertEquals(
+            "nothing found: every request on the return a file's or the unshielded part's, no manifest, mask or call",
+            received("/") - all,
+            files() - filesBefore + unshieldedReads() - unshieldedBefore,
+        )
         tab("Details")
         val header = syncHeader(full = false)
         assertEquals("no sync on the return", "Last incremental sync", header.label)
         val check = sectionHeader("last-update")
         revealSection("last-update")
         assertTrue(check.label, check.label.contains("update, "))
-        checkLine("return.txt", "after 70 s\t${files() - filesBefore} file requests, ${received("/") - all} in all\t${check.label}")
+        checkLine(
+            "return.txt",
+            "after 70 s\t${files() - filesBefore} file requests, ${unshieldedReads() - unshieldedBefore} unshielded, ${received("/") - all} in all\t" +
+                check.label,
+        )
     }
 
     /**

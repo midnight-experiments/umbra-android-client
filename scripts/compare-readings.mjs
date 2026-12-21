@@ -8,8 +8,9 @@
 // valued at the same time (`--at`), the balance and each chain's value; and, for each sync, the requests the server
 // received, phase by phase: the same phases, in the same order within each half (the shielded and Dust halves run at
 // the same time, so the order between them is not compared; a phase that comes twice is paired by its turn), and in
-// each the same requests (method, route, status, bytes up, bytes down) in any order, and the two modules' summaries. Times are not compared. Node 18 or later, no
-// dependency.
+// each the same requests (method, route, status, bytes up, bytes down) in any order, and the two modules' summaries;
+// and, when either reading has an unshielded part (`--unshielded`), the same unshielded height, then the same address,
+// rows and balances. Times are not compared. Node 18 or later, no dependency.
 //
 //   node scripts/compare-readings.mjs [--view-only] <ios.json> <android.json> [<server log> <requests of the first>]
 //
@@ -76,8 +77,23 @@ if (sv.shielded.height !== wv.shielded.height) {
   process.stdout.write(`NOT COMPARED: the readings are at heights ${sv.shielded.height} and ${wv.shielded.height}\n`);
   process.exit(1);
 }
-for (const key of ["walletId", "server", "network", "addresses", "genesis", "send", "tables", "held", "padding", "following", "socket", "parameters", "readDelay", "readIn"]) {
+for (const key of ["walletId", "server", "network", "addresses", "genesis", "send", "tables", "held", "padding", "following", "socket", "parameters", "readDelay", "readIn", "served"]) {
   check(key, sv[key], wv[key]);
+}
+
+// The unshielded part, when either reading has one: its height, then its address, rows and balances.
+const [su, wu] = [sv.unshielded ?? null, wv.unshielded ?? null];
+let unshieldedLine = "no unshielded part";
+if (su !== null || wu !== null) {
+  if (su === null || wu === null) differences.push(`unshielded part: iOS ${su === null ? "none" : "read"}, Android ${wu === null ? "none" : "read"}`);
+  else if (su.height !== wu.height) {
+    process.stdout.write(`NOT COMPARED: the unshielded parts are at heights ${su.height} and ${wu.height}\n`);
+    process.exit(1);
+  } else {
+    for (const key of ["address", "served", "problem", "height", "outputs", "balances"]) check(`unshielded ${key}`, su[key], wu[key]);
+    const outputs = su.outputs ?? [];
+    unshieldedLine = `unshielded at ${su.height}: ${outputs.length} rows (${outputs.filter((o) => o.spent).length} spent), ${(su.balances ?? []).length} balances`;
+  }
 }
 
 // The Dust part: its height, then every chain's fields that do not depend on the time, then what the chains are worth.
@@ -182,7 +198,7 @@ const dustLine =
       `${sd.pending} pending, balance ${valued.join(" and ") || "not compared"}`;
 process.stdout.write(
   `height ${sv.shielded.height}: ${coins.length} coins (${coins.filter((c) => c.spent).length} spent, ${coins.filter((c) => c.pathHeight !== undefined).length} with a path), ` +
-    `fields compared ${[...fields].sort().join(", ")}; ${sv.shielded.balances.length} balances; ${dustLine}; ${swift.reports.length} sync(s), ${requests} requests compared phase by phase` +
+    `fields compared ${[...fields].sort().join(", ")}; ${sv.shielded.balances.length} balances; ${dustLine}; ${unshieldedLine}; ${swift.reports.length} sync(s), ${requests} requests compared phase by phase` +
     (serverLog === undefined ? "\n" : `; ${received} requests the server received compared\n`),
 );
 if (differences.length > 0) {

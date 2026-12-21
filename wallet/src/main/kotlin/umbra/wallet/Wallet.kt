@@ -2,6 +2,15 @@
 // following of new heights (`Follow.kt`), the transfers it sent (`send/SentTransfer.kt`), and the view the screens
 // draw. Ported from the web wallet's `src/wallet.ts`; a transfer's steps are in `send/`.
 //
+// A wallet opened to read unshielded tokens (`WalletOptions.unshielded`, off by default: the read names the wallet's
+// unshielded address to the server) also holds the outputs of that address (`sync/Unshielded.kt`), read from
+// `mod-unshielded` at each sync, after the two halves, and kept current by the topic `unshielded.changes`. That read
+// passes or fails alone: its failure is in the report's `unshielded`, never in the sync's error, and leaves its rows as
+// they were. A server that does not serve a module leaves the others working: the wallet notes it (`served`) and reads
+// what is served. A module is not served when its file route answers `404` to the read of the server's height; any
+// other `404` (a name, a table or a block a served module does not have) is an error, where the web wallet takes every
+// `404` of a pass as a module not served.
+//
 // The last full sync's report and the last incremental sync's are saved beside the wallet's state
 // (`<prefix>/reports.json`, `SavedReports`) when a sync of that kind ends, and read when the wallet is opened, so the
 // screens show them at the next launch; a file of another format, or one that cannot be read, is taken as none.
@@ -40,6 +49,7 @@ import kotlinx.serialization.json.Json
 import uniffi.ps_client.WalletKeys
 import umbra.client.Bytes
 import umbra.client.JSONValue
+import umbra.client.RouteAnswerError
 import umbra.client.SyncModule
 import umbra.client.commitmentEntryBytes
 import umbra.client.firstCoinRecordParts
@@ -73,6 +83,12 @@ data class WalletOptions(
      * reads) and reading it privately in an update; 0 (the default) reads it at once.
      */
     val readDelay: Long = 0,
+    /**
+     * Whether the wallet reads the unshielded outputs of its address from `mod-unshielded`. Off by default: unlike the
+     * private reads, that read names the wallet's unshielded address in its requests and in its topic's filter, so the
+     * server learns it. A wallet opened from a Zswap seed has no unshielded address and never reads them.
+     */
+    val unshielded: Boolean = false,
 )
 
 /** What one sync did and cost. */
@@ -92,6 +108,11 @@ data class SyncReport(
     val requests: List<RequestLog>,
     val shielded: ShieldedSummary? = null,
     val dust: DustSummary? = null,
+    /**
+     * What it read of the unshielded outputs, when it read them. A failure of that read is here and not in `error`: the
+     * shielded and Dust halves pass or fail without it. Null in a report of a build before it, and when none was read.
+     */
+    val unshielded: UnshieldedSummary? = null,
     val log: List<String>,
     val error: String? = null,
 )
@@ -139,6 +160,12 @@ internal class LogLines {
 
 /** The height the topic's files are at, per half (Swift's named tuple). */
 data class FilesAt(val shielded: Long? = null, val dust: Long? = null)
+
+/**
+ * Whether the server serves `mod-shielded` and `mod-dust`, per module: null until asked, false when it answered `404`
+ * (Swift's named tuple).
+ */
+data class Served(val shielded: Boolean? = null, val dust: Boolean? = null)
 
 /** What an update did: the entries each half's files gained, and whether the private read ran (Swift's named tuple). */
 data class UpdateOutcome(val shielded: Long, val dust: Long, val privateRead: Boolean)
@@ -198,6 +225,30 @@ class Wallet private constructor(
 
     /** Null for a wallet with no Dust key, or opened with `dust` off. */
     val dust: DustWallet?
+
+    /**
+     * The unshielded outputs of the wallet's address; null for a wallet with no unshielded key (opened from a Zswap
+     * seed), or not opened to read them (`WalletOptions.unshielded`).
+     */
+    val unshielded: UnshieldedWallet?
+
+    /**
+     * Whether the server serves `mod-shielded` and `mod-dust`: null until a height was asked of the module, false when
+     * it answered `404`. A sync asks again; an update leaves a module not served out.
+     */
+    var served: Served = Served()
+        internal set
+
+    /** Reads of the unshielded routes that ended, passed or not: the follower tells from it whether an update read them. */
+    var unshieldedReads: Long = 0
+        private set
+
+    /**
+     * Whether the topic keeps the unshielded rows current, as the follower found when the wallet's work began: an update
+     * does not read the routes then. Set by the follower on its owner's thread, before the work; false while no follower
+     * runs.
+     */
+    internal var unshieldedFollowed = false
     private val syncLock = ReentrantLock()
     private var syncing: CompletableDeferred<SyncReport>? = null
 
@@ -223,6 +274,8 @@ class Wallet private constructor(
         stateFile = WalletStateFile(storage = journal, key = "$prefix/wallet.json")
         shielded = ShieldedWallet(storage = journal, prefix = "$prefix/shielded", stateFile = stateFile)
         dust = if (keys.hasDust() && options.dust) DustWallet(storage = journal, prefix = "$prefix/dust", stateFile = stateFile) else null
+        val address = if (options.unshielded) keys.addresses(network = options.network).unshielded else null
+        unshielded = if (address != null) UnshieldedWallet(address = address, stateFile = stateFile) else null
     }
 
     companion object {
@@ -262,6 +315,7 @@ class Wallet private constructor(
             val wallet = Wallet(server = base, keys = keys, options = options, storage = storage, transport = transport, scanner = scanner, prefix = prefix)
             wallet.shielded.load()
             wallet.dust?.load()
+            wallet.unshielded?.load()
             wallet.loadReports()
             wallet.transfers = loadTransfers(wallet.shielded.storage, prefix = prefix)
             return wallet
@@ -380,8 +434,8 @@ class Wallet private constructor(
         currentCoroutineContext().ensureActive()
         val report = SyncReport(
             startedAt = startedAt, wallMs = monotonicMilliseconds() - started, kind = kind, scanner = scanner.name, phases = meter.phases,
-            totals = meter.totals(), requests = meter.requests, shielded = done.shielded, dust = done.dust, log = log.all,
-            error = if (done.errors.isEmpty()) null else done.errors.joinToString("; "),
+            totals = meter.totals(), requests = meter.requests, shielded = done.shielded, dust = done.dust, unshielded = done.unshielded,
+            log = log.all, error = if (done.errors.isEmpty()) null else done.errors.joinToString("; "),
         )
         keep(report)
         return report
@@ -406,6 +460,7 @@ class Wallet private constructor(
     private class RunOutcome {
         var shielded: ShieldedSummary? = null
         var dust: DustSummary? = null
+        var unshielded: UnshieldedSummary? = null
         var gainedShielded = 0L
         var gainedDust = 0L
         var privateRead = false
@@ -416,12 +471,31 @@ class Wallet private constructor(
      * The target height T of a sync or an update that no topic message gave one: the server's height now (the
      * `X-Umbra-Height` of a first answer, `ModuleClient.serverHeight`), never below a height the wallet holds its files
      * at (a server behind that is answered `409 height-ahead` and waited for). Not the heights the topic's frames named
-     * (`heightSeen`): a frame may name a height no server reached.
+     * (`heightSeen`): a frame may name a height no server reached. The height is `mod-shielded`'s, or `mod-dust`'s on a
+     * server without it; a module that answers `404` is not served (`served`), and null when neither is. An update asks
+     * a module noted as not served only when `recheck` is set (a sync does).
      */
-    private suspend fun targetHeight(meter: Meter): Long = meter.phase("height") { note ->
-        val served = ModuleClient(base = server, module = SyncModule.shielded, transport = transport, meter = meter).serverHeight("commitments")
-        val target = maxOf(served, shielded.filesHeight ?: 0, dust?.filesHeight ?: 0)
-        note("the server at $served: every file is read as of height $target")
+    private suspend fun targetHeight(meter: Meter, recheck: Boolean = false): Long? = meter.phase("height") { note ->
+        suspend fun ask(module: SyncModule, file: String): Long? {
+            if (!recheck && (if (module == SyncModule.shielded) served.shielded else served.dust) == false) return null
+            try {
+                val height = ModuleClient(base = server, module = module, transport = transport, meter = meter).serverHeight(file)
+                served = if (module == SyncModule.shielded) served.copy(shielded = true) else served.copy(dust = true)
+                return height
+            } catch (error: Exception) {
+                if (error is CancellationException || !notServed(error)) throw error
+                served = if (module == SyncModule.shielded) served.copy(shielded = false) else served.copy(dust = false)
+                return null
+            }
+        }
+        var asked = ask(SyncModule.shielded, "commitments")
+        if (asked == null && dust != null) asked = ask(SyncModule.dust, "spends")
+        if (asked == null) {
+            note("the server serves ${if (dust == null) "no mod-shielded" else "neither mod-shielded nor mod-dust"}: no file is read")
+            return@phase null
+        }
+        val target = maxOf(asked, shielded.filesHeight ?: 0, dust?.filesHeight ?: 0)
+        note("the server at $asked: every file is read as of height $target")
         target
     }
 
@@ -435,20 +509,45 @@ class Wallet private constructor(
      * memory and in storage; the other's result stands. `readFiles` false: a topic message in step brought the files
      * to `given` (a half at another height reads its own). Throws nothing: a cancellation ends it as an error, and
      * `runSync` and `update` look at the coroutine's cancellation after it.
+     *
+     * Then the unshielded outputs, for a wallet that reads them: at every sync, and at an update while the topic does
+     * not keep them current. After the halves, never beside them: its rows are saved in the wallet's record, which a
+     * half's failed pass puts back. Its failure is its own (`readUnshielded` never throws).
      */
     private suspend fun run(meter: Meter, log: LogLines, sync: Boolean, readFiles: Boolean, given: Long?): RunOutcome {
+        val out = runHalves(meter, log, sync = sync, readFiles = readFiles, given = given)
+        val half = unshielded
+        if (half != null && currentCoroutineContext().isActive && (sync || (half.served != false && !unshieldedFollowed))) {
+            out.unshielded = readUnshielded(meter)
+        }
+        return out
+    }
+
+    private suspend fun runHalves(meter: Meter, log: LogLines, sync: Boolean, readFiles: Boolean, given: Long?): RunOutcome {
         val out = RunOutcome()
         fun label(half: Half): String =
             if (sync) (if (half == Half.shielded) "shielded sync" else "Dust sync") else (if (half == Half.shielded) "shielded" else "Dust")
         var target: Long
         try {
-            target = given ?: targetHeight(meter)
+            if (given != null) {
+                target = given
+            } else {
+                val asked = targetHeight(meter, recheck = sync)
+                // Neither module served: no file is read, and the unshielded outputs are the run.
+                    ?: return out
+                target = asked
+            }
         } catch (error: Exception) {
             // A cancellation too: the caller looks at it.
             out.errors.add("the server's height: ${describeError(error)}")
             return out
         }
-        val alive = if (dust == null) mutableSetOf(Half.shielded) else mutableSetOf(Half.shielded, Half.dust)
+        // A module the server does not serve is left out; one that answers `404` now is not served from here on. A sync
+        // asks again: the height's read asked `mod-shielded`, and `mod-dust` is tried by its pass.
+        if (sync && served.dust == false) served = served.copy(dust = null)
+        val alive = mutableSetOf<Half>()
+        if (served.shielded != false) alive.add(Half.shielded)
+        if (dust != null && served.dust != false) alive.add(Half.dust)
         val privateDone = mutableSetOf<Half>()
         val mismatched = mutableSetOf<Half>()
         var tails = readFiles
@@ -464,6 +563,30 @@ class Wallet private constructor(
             alive.remove(half)
             out.errors.add("${label(half)}: ${describeError(error)}")
             if (error is ManifestMismatch) mismatched.add(half)
+        }
+
+        /**
+         * Whether a half's pass failed because the server does not serve its module: a `404` from a module not known to
+         * be served (at a sync, from any module), whose file route answers `404` to the read of the server's height too (a
+         * served module answers that one whatever it holds). The half is then left out with no error, and noted as not
+         * served. A `404` of a served module (a name, a table or a block it does not have) stays the pass's error.
+         */
+        suspend fun leftOut(half: Half, error: Throwable): Boolean {
+            // A sync asks again for a module an earlier sync found served: a server may have dropped it since.
+            if (!notServed(error) || !(sync || (if (half == Half.shielded) served.shielded else served.dust) != true)) return false
+            val module = if (half == Half.shielded) SyncModule.shielded else SyncModule.dust
+            try {
+                ModuleClient(base = server, module = module, transport = transport, meter = meter)
+                    .serverHeight(if (half == Half.shielded) "commitments" else "spends")
+                return false
+            } catch (probe: Exception) {
+                // A cancellation too: the half fails with its error, and the caller looks at the cancellation.
+                if (!notServed(probe)) return false
+            }
+            alive.remove(half)
+            served = if (half == Half.shielded) served.copy(shielded = false) else served.copy(dust = false)
+            log.add("${if (half == Half.shielded) "shielded" else "dust"}: the server does not serve ${module.rawValue} (404)")
+            return true
         }
 
         /**
@@ -485,8 +608,10 @@ class Wallet private constructor(
                     // back below their height.
                     target = maxOf(served, shielded.filesHeight ?: 0, dust?.filesHeight ?: 0)
                     waits = true
+                } else if (latest > 0) {
+                    target = maxOf(target + 1, latest)
                 } else {
-                    target = maxOf(target + 1, if (latest > 0) latest else targetHeight(meter))
+                    target = maxOf(target + 1, targetHeight(meter) ?: (target + 1))
                 }
             } catch (error: Exception) {
                 // A cancellation too: the caller looks at it.
@@ -504,21 +629,23 @@ class Wallet private constructor(
             val gone = LinkedHashMap<Half, TargetGone>()
             when (s) {
                 is HalfResult.passed -> {
+                    served = served.copy(shielded = true)
                     out.gainedShielded += s.value.gained
                     scannedShielded += s.value.scanned
                     foundShielded += s.value.found
                 }
                 is HalfResult.gone -> gone[Half.shielded] = s.refusal
-                is HalfResult.failed -> fail(Half.shielded, s.error)
+                is HalfResult.failed -> if (!leftOut(Half.shielded, s.error)) fail(Half.shielded, s.error)
                 null -> {}
             }
             when (d) {
                 is HalfResult.passed -> {
+                    served = served.copy(dust = true)
                     out.gainedDust += d.value.gained
                     foundDust += d.value.found
                 }
                 is HalfResult.gone -> gone[Half.dust] = d.refusal
-                is HalfResult.failed -> fail(Half.dust, d.error)
+                is HalfResult.failed -> if (!leftOut(Half.dust, d.error)) fail(Half.dust, d.error)
                 null -> {}
             }
             see(target)
@@ -548,7 +675,7 @@ class Wallet private constructor(
                     out.shielded = ps.value.summary?.over(entries = scannedShielded, candidates = foundShielded)
                 }
                 is HalfResult.gone -> gone[Half.shielded] = ps.refusal
-                is HalfResult.failed -> fail(Half.shielded, ps.error)
+                is HalfResult.failed -> if (!leftOut(Half.shielded, ps.error)) fail(Half.shielded, ps.error)
                 null -> {}
             }
             when (pd) {
@@ -558,7 +685,7 @@ class Wallet private constructor(
                     out.dust = pd.value.summary?.over(candidates = foundDust)
                 }
                 is HalfResult.gone -> gone[Half.dust] = pd.refusal
-                is HalfResult.failed -> fail(Half.dust, pd.error)
+                is HalfResult.failed -> if (!leftOut(Half.dust, pd.error)) fail(Half.dust, pd.error)
                 null -> {}
             }
             if (gone.isNotEmpty() && move(gone)) continue
@@ -803,8 +930,8 @@ class Wallet private constructor(
                 if (!isActive) return@withContext
                 val report = SyncReport(
                     startedAt = startedAt, wallMs = monotonicMilliseconds() - started, kind = "update", scanner = scanner.name,
-                    phases = meter.phases, totals = meter.totals(), requests = meter.requests, shielded = null, dust = null, log = log.all,
-                    error = if (done.errors.isEmpty()) null else done.errors.joinToString("; "),
+                    phases = meter.phases, totals = meter.totals(), requests = meter.requests, shielded = null, dust = null,
+                    unshielded = done.unshielded, log = log.all, error = if (done.errors.isEmpty()) null else done.errors.joinToString("; "),
                 )
                 keep(report, sync = false)
                 lastUpdate = report
@@ -821,10 +948,64 @@ class Wallet private constructor(
         if (d.toCheckSince == null && runCatching { d.chainsToCheck(keys = keys) }.getOrNull() == true) d.toCheckSince = heightSeen ?: 0
     }
 
-    /** Saves the files the topic's messages grew and the state, between syncs. */
+    /**
+     * Saves the files the topic's messages grew and the state, between syncs; and the height the frames moved the
+     * unshielded rows to.
+     */
     fun saveFiles() {
         shielded.saveFiles()
         dust?.saveFiles()
+        unshielded?.saveIfChanged()
+    }
+
+    /**
+     * One read of the unshielded outputs: every page of `outputs` and the changes since for a wallet that holds none,
+     * the changes since the synced height otherwise. It never throws: a server without the module leaves `served`
+     * false, any other failure is the part's `problem`, and the shielded and Dust halves are not touched. Returns what
+     * the read did, for a sync's report; null for a wallet that does not read them, and for a read that was cancelled
+     * (the app's Logout), which changes nothing. Called from the wallet's owner, one call at a time, as a sync is; the
+     * follower takes its end when the work it was part of ends (`Follow.synced`, `Follow.work`, `Follow.releaseFrames`).
+     */
+    suspend fun readUnshielded(meter: Meter = Meter()): UnshieldedSummary? {
+        val half = unshielded ?: return null
+        try {
+            return withContext(Dispatchers.IO) {
+                try {
+                    val read = meter.phase("unshielded") { note ->
+                        val done = umbra.wallet.readUnshielded(UnshieldedClient(base = server, transport = transport, meter = meter), half)
+                        note(
+                            "${if (done.kind == "outputs") "every output, then the changes since" else "the changes since the synced height"}: " +
+                                "${done.rows} row${if (done.rows == 1L) "" else "s"} in ${done.pages} page${if (done.pages == 1L) "" else "s"}, " +
+                                "at height ${done.height}",
+                        )
+                        done
+                    }
+                    half.served = true
+                    half.problem = null
+                    see(read.height)
+                    UnshieldedSummary(served = true, read = read)
+                } catch (error: UnshieldedNotServed) {
+                    half.served = false
+                    half.problem = null
+                    UnshieldedSummary(served = false)
+                } catch (error: Exception) {
+                    if (error is CancellationException || !isActive) return@withContext null
+                    // Whatever the failure's text holds, the report and the screens never show the address.
+                    half.problem = describeError(error).replace(half.address, "…")
+                    UnshieldedSummary(served = half.served, error = half.problem)
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            // Cancelled (the app's Logout): nothing is returned, as the Swift's read returns nil.
+            return null
+        } finally {
+            unshieldedReads += 1
+        }
+    }
+
+    /** After a frame of the topic changed rows: they are saved now. */
+    internal fun unshieldedChanged() {
+        unshielded?.save()
     }
 
     /** Reads, on demand, where the spent coins were spent (the nullifier table). Cancelled, it puts everything back and throws. */
@@ -888,6 +1069,7 @@ class Wallet private constructor(
         stopFollowing()
         val follow = Follow(wallet = this)
         following = follow
+        unshieldedFollowed = false
         return follow
     }
 
@@ -897,6 +1079,7 @@ class Wallet private constructor(
         follow.stop()
         stoppedSocket = follow.socketView
         following = null
+        unshieldedFollowed = false
     }
 
     /**
@@ -907,8 +1090,10 @@ class Wallet private constructor(
     fun forget() {
         stopFollowing()
         filesAt = FilesAt()
+        served = Served()
         shielded.forget()
         dust?.forget()
+        unshielded?.reset()
         stateFile.delete()
         journal.delete(reportsKey)
         transfers = emptyList()
@@ -935,6 +1120,31 @@ class Wallet private constructor(
             parameters = parameters, prover = prover, node = node, feeReady = if (d != null) feeChains(keys = keys, wallet = d).isNotEmpty() else false,
             tables = tables(), held = held(), padding = options.padding.rawValue, following = following?.status,
             socket = following?.socketView ?: stoppedSocket, readDelay = readDelay, readIn = readIn, sent = transfers,
+            served = served, unshielded = unshieldedView(),
+        )
+    }
+
+    /** The unshielded outputs as the screens show them; null for a wallet that does not read them. */
+    private fun unshieldedView(): UnshieldedView? {
+        val u = unshielded ?: return null
+        val outputs = u.state.outputs.map { o ->
+            UnshieldedOutputView(
+                intentHash = o.row.intentHash, outputNo = o.row.outputNo, type = o.row.tokenType, value = o.row.value, height = o.row.height,
+                txIndex = o.row.txIndex, blockTime = o.row.blockTime, spent = o.row.spentHeight != null, spentHeight = o.row.spentHeight,
+                spentTransaction = o.row.spentTxIndex, sentIn = o.sentIn,
+            )
+        }
+        val balances = u.balances().map { balance ->
+            UnshieldedBalance(
+                type = balance.type, value = balance.value,
+                spendable = u.spendable(type = balance.type).fold("0") { sum, o -> addDecimal(sum, o.row.value) },
+            )
+        }
+        val following = following
+        return UnshieldedView(
+            address = u.address, served = u.served, problem = u.problem, height = u.state.height, outputs = outputs, balances = balances,
+            topic = following?.unshieldedSubscription ?: UnshieldedTopicState.none, inStep = following?.unshieldedInStep ?: false,
+            lastRead = u.lastRead?.let { UnshieldedReadView(read = it.read, at = it.at) },
         )
     }
 
@@ -1016,6 +1226,9 @@ class Wallet private constructor(
             out.add(HeldBytes("dust: group roots of both trees", (d.roots.size + d.generationRoots.size).toLong()))
             out.add(HeldBytes("dust: masks", d.masks.heldBytes))
         }
+        // As the web wallet counts them: about 120 bytes a row.
+        val u = unshielded
+        if (u != null) out.add(HeldBytes("unshielded: output rows", u.state.outputs.size.toLong() * 120))
         return out.toList()
     }
 }
@@ -1051,6 +1264,12 @@ fun feeChains(keys: WalletKeys, wallet: DustWallet): List<FeeChain> {
     }
     return out.sortedWith { a, b -> compareDecimal(b.value, a.value) }
 }
+
+/**
+ * A module's answer that the server does not serve it: `404` in the core's envelope (no module route answers the path,
+ * or a file route of no module). The web wallet's `notServed`.
+ */
+internal fun notServed(error: Throwable): Boolean = (error as? RouteAnswerError.server)?.status == 404
 
 /** What a throwing body gave, as a value: its cancellation too, so a half that was stopped goes back. */
 internal suspend fun <T> outcome(body: suspend () -> T): Result<T> =

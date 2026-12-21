@@ -93,8 +93,8 @@ class UnshieldedWallet internal constructor(
     val address: String,
     internal val stateFile: WalletStateFile,
 ) {
+    /** Settable, as the shielded and Dust halves' states are, for the app's transfer fixture in its UI tests. */
     var state: UnshieldedStored = UnshieldedStored(address = address)
-        internal set
 
     /** Whether the server serves the module: null until a read was answered or refused `404`. Not stored. */
     var served: Boolean? = null

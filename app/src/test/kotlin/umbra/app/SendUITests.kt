@@ -169,7 +169,8 @@ fun WalletUITest.sendNow(shots: List<String> = emptyList(), prefix: String = "",
     // The outcome shows at the top of the sheet, under the amount; the sheet scrolls back to it.
     val outcome = el("transfer-outcome")
     assertTrue("the outcome", outcome.waitForExistence(timeout))
-    val steps = listOf("sync", "build", "root", "prove", "verdict", "submit").map { el("transfer-step-$it") }.filter { it.exists }.map { it.label }
+    val steps = listOf("sync", "build", "root", "chain", "prove", "check", "verdict", "submit").map { el("transfer-step-$it") }.filter { it.exists }
+        .map { it.label }
     record("send.txt", "${prefix}outcome\t${outcome.label}")
     for (s in steps) record("send.txt", "${prefix}step\t$s")
     // The hash the app showed, for a verifier outside it to compare with the transaction the stand-in received.
@@ -217,6 +218,16 @@ fun WalletUITest.transfersSent(): List<String> {
     openSection("transfers")
     val row = SemanticsMatcher("a transfer sent's row") { it.config.getOrNull(SemanticsProperties.TestTag)?.startsWith("transfer-sent-") == true }
     return compose.onAllNodes(row, useUnmergedTree = true).fetchSemanticsNodes(atLeastOneRootRequired = false).map { label(it) }
+}
+
+/**
+ * The placeholder the field `tag` shows while it is empty (XCUITest's `placeholderValue`): the text drawn inside it; null
+ * when it shows none, or there is no such field.
+ */
+fun WalletUITest.placeholderOf(tag: String): String? {
+    val text = SemanticsMatcher("a text") { it.config.getOrNull(SemanticsProperties.Text) != null }
+    return compose.onAllNodes(text and hasAnyAncestor(hasTestTag(tag)) and notCovered, useUnmergedTree = true)
+        .fetchSemanticsNodes(atLeastOneRootRequired = false).firstOrNull()?.let { label(it) }
 }
 
 /** The threads stepper's label, "Threads: 8": its text, in the row `prover-threads` (iOS's `app.steppers[…].label`). */
@@ -548,7 +559,13 @@ class SendUITests : WalletUITest() {
         assertFalse(el("send-sync-failed").label, el("send-sync-failed").exists)
         assertEquals("the manifest of the sync's height, once", 1, receivedMatching(manifestsByHeight) - manifests)
         assertEquals("no latest manifest", 0, received("/shielded/manifest") - latest)
-        assertTrue(el("This wallet holds no shielded token to send.").exists)
+        // No shielded token to offer. Unshielded tokens are read from the first sync, so the phrase's NIGHT, when it holds
+        // some, is offered: as the first choice, which a shielded token would come before.
+        val placeholder = placeholderOf("send-address")
+        assertTrue(
+            "no shielded token offered: ${placeholder ?: "no form"}",
+            el("This wallet holds no shielded or unshielded token to send.").exists || placeholder == "mn_addr_preprod1…",
+        )
         record("send.txt", "opening Send\ta sync: 1 manifest of its height, 0 latest")
         el("send-close").tap()
 

@@ -34,13 +34,13 @@ import uniffi.ps_client.TransferRequest
 
 class SentTransferTests {
     companion object {
-        private val fixture: JSONValue by lazy {
+        internal val fixture: JSONValue by lazy {
             val text = (SentTransferTests::class.java.getResourceAsStream("/fixtures/transfer-web-wallet.json")
                 ?: throw FileNotFoundException("fixtures/transfer-web-wallet.json")).use { String(it.readBytes(), Charsets.UTF_8) }
             JSON.value(text)
         }
 
-        private fun hex(value: JSONValue?): ByteArray {
+        internal fun hex(value: JSONValue?): ByteArray {
             val text = value?.string ?: throw WalletError("not hex: $value")
             return Bytes.fromHex(text)
         }
@@ -52,13 +52,13 @@ class SentTransferTests {
 
         /**
          * A wallet of the synthetic chain's made-up mnemonic, over `storage`, holding that chain's last sync as a sync would
-         * leave it, written to `storage`.
+         * leave it, written to `storage`. With `unshielded`, it reads its unshielded tokens (none read yet).
          */
-        private fun seeded(storage: Storage): Wallet {
+        internal fun seeded(storage: Storage, unshielded: Boolean = false): Wallet {
             val f = fixture
             val wallet = Wallet.open(
-                server = "http://127.0.0.1:1", secret = f["secret"]!!.string!!, options = WalletOptions(network = f["network"]!!.string!!),
-                storage = storage,
+                server = "http://127.0.0.1:1", secret = f["secret"]!!.string!!,
+                options = WalletOptions(network = f["network"]!!.string!!, unshielded = unshielded), storage = storage,
             )
             val s = f["sync"]!!["shielded"]!!
             val m = s["manifest"]!!
@@ -137,8 +137,11 @@ class SentTransferTests {
         }
 
         /** The same store opened again, as at a new launch. */
-        private fun reopened(storage: Storage, like: Wallet): Wallet =
-            Wallet.withKeys(server = like.server, keys = like.keys, options = WalletOptions(network = like.network), storage = storage)
+        internal fun reopened(storage: Storage, like: Wallet): Wallet =
+            Wallet.withKeys(
+                server = like.server, keys = like.keys, options = WalletOptions(network = like.network, unshielded = like.unshielded != null),
+                storage = storage,
+            )
 
         private fun record(hash: String, positions: List<Long>, goodUntil: String = "2026-12-02T03:00:20.000Z"): SentTransfer = SentTransfer(
             hash = hash, at = "2026-12-02T00:01:21.000Z", type = "0".repeat(64), amount = "1500000", to = fixture["recipient"]!!.string!!,
@@ -257,6 +260,28 @@ class SentTransferTests {
         assertTrue(again.settleSent(now = millisecondsOf(iso = "2026-12-02T03:00:21Z")))
         assertNull(again.dust?.state?.chains?.get(0)?.sentIn)
         assertEquals("spent", again.transfers[0].settled)
+    }
+
+    /**
+     * Android's own: the record is kept from before the submission, so a sync can settle it while the submission still
+     * waits for its finality. The submission's later copy, with its status and no `settled`, keeps what was found.
+     */
+    @Test
+    fun testTheSubmissionsLaterCopyKeepsWhatWasSettled() {
+        val storage = MemoryStorage()
+        val wallet = seeded(storage)
+        wallet.record(record("aa", positions = listOf(3, 6)))
+        wallet.markSent("aa", positions = listOf(3, 6), chain = 1)
+        wallet.shielded.state = wallet.shielded.state.copy(
+            coins = wallet.shielded.state.coins.map { if (listOf(3L, 6L).contains(it.position)) it.copy(spentEntries = listOf(7L)) else it },
+        )
+        assertTrue(wallet.settleSent(now = millisecondsOf(iso = "2026-12-02T00:05:00Z")))
+        assertEquals("spent", wallet.transfers[0].settled)
+        // The submission's copy, made before the settling, now with its finality.
+        wallet.record(record("aa", positions = listOf(3, 6)).copy(status = SentStatus.finalized))
+        assertEquals(SentStatus.finalized, wallet.transfers[0].status)
+        assertEquals("spent", wallet.transfers[0].settled)
+        assertEquals("spent", reopened(storage, like = wallet).transfers[0].settled)
     }
 
     /**

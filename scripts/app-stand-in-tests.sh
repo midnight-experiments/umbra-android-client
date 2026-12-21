@@ -29,8 +29,8 @@ HERE="$(cd "$(dirname "$0")/.." && pwd)"
 UPSTREAM="${UPSTREAM:-http://127.0.0.1:10620}"
 NODE="${NODE:-wss://preprod-rpc.zkdojo.com}"
 ALL_CLASSES="UmbraWalletAppUITests FirstSyncUITests UnshieldedUITests StatusUITests OpenChecksUITests LogoutUITests
-  LogoutDuringSyncUITests NoRequestUITests SavedReportsUITests ProverUITests SendUITests KillDuringSubmissionUITests
-  ProofServerUITests"
+  LogoutDuringSyncUITests NoRequestUITests SavedReportsUITests ProverUITests SendUITests UnshieldedSendUITests
+  KillDuringSubmissionUITests ProofServerUITests"
 CLASSES="${CLASSES:-$ALL_CLASSES}"
 GATED="${GATED:-testMaterialFromTheDataProvider}"
 mkdir -p "$OUT"

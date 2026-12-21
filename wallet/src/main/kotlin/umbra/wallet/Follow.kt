@@ -693,6 +693,8 @@ class Follow internal constructor(internal val wallet: Wallet) {
                 if (changed > 0) {
                     try {
                         wallet.unshieldedChanged()
+                        // A transfer sent whose outputs now show spent frees its marks (the web wallet's `unshieldedChanged`).
+                        wallet.settleSent(scope = SettleScope.unshielded)
                     } catch (error: Exception) {
                         saveSoon()
                     }

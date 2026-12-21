@@ -1,22 +1,27 @@
 // The Send sheet: the web wallet's form (`sendSheet` in `src/ui/main.ts`): the token with what can be sent now, the
-// shielded address to send to, the amount with Max, and Review, which checks them. Beside the address, a button opens
-// the app's fixed address book (`AddressBook` in the library): the entries of the wallet's network but its own address,
-// each its name and its address shortened; a choice puts the whole address in the field, in place of what it held. With
-// no entry left, no button. Nothing is added to the book, changed or removed in the app. Opening the sheet starts a sync
-// (specification 00072, FR-013): the form says so while it runs, Review waits for it, and a sync that failed is said
-// with its reason (Send now then syncs first when the last sync that passed is over 3 minutes old). The review shows
-// the figures that need no proof (the amount, where it goes, the coins the transfer would spend and the change back to
-// the wallet) and what sending will take on this device: the number of proofs and a time for them from the last proof
-// made here, or that none was made yet. The prover's material must be held first: the review says so and downloads it
-// (from Config's source) before Send now can be pressed; a node must be set in Config, where the transfer is submitted.
-// With an external proof server set in Config, the review says the proofs are made there, which is given the coins'
-// secret keys, and asks for no material.
+// address to send to, the amount with Max, and Review, which checks them. The token chosen gives the transfer's kind:
+// a shielded token's coins go to a shielded address; an unshielded token's outputs (NIGHT and others, marked
+// "unshielded") go to an unshielded address, and are offered only while the Wallet screen's switch has the wallet read
+// them: with it off the form says so, and Send never turns it on. Beside a shielded address, a button opens the app's
+// fixed address book (`AddressBook` in the library), which holds shielded addresses only: the entries of the wallet's
+// network but its own address, each its name and its address shortened; a choice puts the whole address in the field,
+// in place of what it held. With no entry left, no button. Nothing is added to the book, changed or removed in the app.
+// Opening the sheet starts a sync (specification 00072, FR-013): the form says so while it runs, Review waits for it,
+// and a sync that failed is said with its reason (Send now then syncs first when the last sync that passed is over 3
+// minutes old). The review shows the figures that need no proof (the amount, where it goes, the coins or outputs the
+// transfer would spend and the change back to the wallet) and what sending will take on this device: the number of
+// proofs and a time for them from the last proof made here, or that none was made yet. The prover's material must be
+// held first: the review says so and downloads it (from Config's source) before Send now can be pressed; a node must be
+// set in Config, where the transfer is submitted. With an external proof server set in Config, the review says the
+// proofs are made there, which is given the coins' secret keys (a shielded transfer) and the Dust secret key, and asks
+// for no material.
 //
-// Send now runs the transfer (`TransferModel`): each step (sync when needed, build, the root against the node, prove,
-// the node's verdict, submit) with its state, its time and what it found; the transaction's hash once proved; then the
-// outcome and the record kept. A proof cannot be stopped: Cancel during the proofs says the proof is still ending, and
-// its result is discarded. While a transfer runs the sheet cannot be closed (Close is off, Back does nothing), so a
-// second one cannot start.
+// Send now runs the transfer (`TransferModel`): each step (sync when needed, build, the root or, for an unshielded
+// transfer, the chain against the node, prove, for an unshielded transfer the check before the node, the node's
+// verdict, submit) with its state, its time and what it found; the transaction's hash once proved; then the outcome and
+// the record kept. A proof cannot be stopped: Cancel during the proofs says the proof is still ending, and its result is
+// discarded. While a transfer runs the sheet cannot be closed (Close is off, Back does nothing), so a second one cannot
+// start.
 //
 // Ported from the iOS wallet's App/UmbraWalletApp/Views/SendSheet.swift.
 
@@ -114,21 +119,42 @@ fun SendSheet() {
     }
 }
 
-/** The token types the wallet holds unspent coins of, in the order the coins are held. */
-private fun types(view: WalletView): List<String> = view.coins.filter { !it.spent }.map { it.type }.distinct()
+/** The wallet reads no unshielded token while the Wallet screen's switch is off: the form says so, once. */
+@Composable
+private fun unshieldedOff(view: WalletView) {
+    if (view.unshielded == null && view.addresses.unshielded != null) {
+        Text(
+            "Unshielded tokens (NIGHT and others) are not read, so they are not offered here: the switch of the Wallet screen's " +
+                "Unshielded tokens section turns their reading on.",
+            Modifier.testTag("send-unshielded-off"),
+            style = Fonts.footnote,
+            color = LocalScheme.current.secondary,
+        )
+    }
+}
 
 @Composable
 private fun form(view: WalletView, onBook: () -> Unit) {
     val model = LocalModel.current
     val scheme = LocalScheme.current
-    val types = types(view)
+    val types = sendChoices(view)
+    val chosen = if (model.send.type in types) model.send.type else types.firstOrNull() ?: ""
+    val unshielded = choiceOf(chosen).kind == SendKind.unshielded
     // The address book's entries this wallet is offered: of its network (the one the address is checked against), not
-    // its own address.
-    val book = addressBookEntries(ownAddress = view.addresses.shielded, network = view.network)
+    // its own address. The book holds shielded addresses: it is offered for a shielded token only.
+    val book = if (unshielded) emptyList() else addressBookEntries(ownAddress = view.addresses.shielded, network = view.network)
+    // The note on unshielded tokens not read, under the form: a footer only when there is one, so no empty room shows.
+    val off: (@Composable () -> Unit)? = if (view.unshielded == null && view.addresses.unshielded != null) ({ unshieldedOff(view) }) else null
     if (types.isEmpty()) {
         FormList {
             syncState()
-            FormSection { Text("This wallet holds no shielded token to send.", color = scheme.secondary) }
+            // With the switch off the wallet does not know its unshielded tokens: the note under this says so.
+            FormSection(footer = off) {
+                Text(
+                    if (view.unshielded == null) "This wallet holds no shielded token to send." else "This wallet holds no shielded or unshielded token to send.",
+                    color = scheme.secondary,
+                )
+            }
         }
         return
     }
@@ -140,22 +166,25 @@ private fun form(view: WalletView, onBook: () -> Unit) {
         FormSection {
             PickerRow(
                 title = "Token",
-                options = types.map { type ->
-                    val t = tokenOf(type)
-                    type to "${t.symbol}: ${units(sumValues(spendableCoins(view, type = type)), t.decimals)} available"
+                options = types.map { choice ->
+                    val t = choiceToken(choice)
+                    val kind = if (choiceOf(choice).kind == SendKind.unshielded) " (unshielded)" else ""
+                    choice to "${t.symbol}$kind: ${units(availableOf(view, choice = choice), t.decimals)} available"
                 },
-                selection = if (model.send.type in types) model.send.type else types[0],
+                selection = chosen,
                 onSelect = { model.send = model.send.copy(type = it) },
                 tag = "send-token",
             )
         }
-        FormSection(header = { Text("To (a shielded address)") }) {
+        FormSection(
+            header = { Text(if (unshielded) "To (an unshielded address)" else "To (a shielded address)", Modifier.testTag("send-address-label")) },
+        ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 // One line that scrolls: a field that wraps an address breaks it where it wraps.
                 FieldBox(
                     value = model.send.address,
                     onValueChange = { model.send = model.send.copy(address = it) },
-                    placeholder = "mn_shield-addr_${view.network}1…",
+                    placeholder = if (unshielded) "${unshieldedAddressPrefix(view.network)}1…" else "mn_shield-addr_${view.network}1…",
                     modifier = Modifier.weight(1f),
                     tag = "send-address",
                     style = Fonts.callout.mono(),
@@ -190,7 +219,8 @@ private fun form(view: WalletView, onBook: () -> Unit) {
                 ActionButton("Max", tag = "send-max", look = ButtonLook.bordered, wide = false) { model.sendMax() }
             }
         }
-        FormSection {
+        // Under Review, so that the form above it keeps its place with the switch off.
+        FormSection(footer = off) {
             ActionButton(
                 if (model.reviewWaiting) "Review, after the sync…" else "Review",
                 tag = "send-review",
@@ -199,7 +229,11 @@ private fun form(view: WalletView, onBook: () -> Unit) {
                 large = true,
                 wide = true,
             ) { model.reviewSend() }
-            Text("Review checks the transfer and shows the coins it would spend. Nothing is sent.", style = Fonts.footnote, color = scheme.secondary)
+            Text(
+                "Review checks the transfer and shows the ${if (unshielded) "outputs" else "coins"} it would spend. Nothing is sent.",
+                style = Fonts.footnote,
+                color = scheme.secondary,
+            )
             if (model.send.problem.isNotEmpty()) {
                 Text(model.send.problem, Modifier.testTag("send-problem"), style = Fonts.callout, color = Color(0.75f, 0.2f, 0.23f))
             }
@@ -242,7 +276,7 @@ private fun syncState() {
 /** The amount and its token, large. */
 @Composable
 private fun amount(review: SendReview) {
-    val t = tokenOf(review.type)
+    val t = review.token
     Row(
         Modifier.testTag("review-amount").semantics(mergeDescendants = true) {},
         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -259,17 +293,32 @@ private fun amount(review: SendReview) {
 
 @Composable
 private fun figures(review: SendReview, withAmount: Boolean = true) {
-    val t = tokenOf(review.type)
-    FormSection {
-        if (withAmount) amount(review)
-        PairRow(name = "To", value = shortAddress(review.to), mono = true)
-        PairRow(
-            name = "Coins spent",
-            value = "${plural(review.inputs.size, "coin")} of ${units(review.inputs.fold("0") { sum, input -> addDecimal(sum, input.value) }, t.decimals)}",
-            valueID = "review-coins",
-        )
-        PairRow(name = "Change back to this wallet", value = review.change?.let { units(it, t.decimals) } ?: "none", valueID = "review-change")
-        PairRow(name = "Root stated", value = "of height ${int(review.rootHeight)}")
+    val t = review.token
+    if (review.kind == SendKind.unshielded) {
+        FormSection {
+            if (withAmount) amount(review)
+            PairRow(name = "To", value = shortAddress(review.to), mono = true)
+            PairRow(
+                name = "Outputs spent",
+                value = "${plural(review.outputs.size, "output")} of ${units(review.outputs.fold("0") { sum, output -> addDecimal(sum, output.value) }, t.decimals)}",
+                valueID = "review-outputs",
+            )
+            PairRow(name = "Change back to this wallet", value = review.change?.let { units(it, t.decimals) } ?: "none", valueID = "review-change")
+            PairRow(name = "Outputs synced to", value = "height ${int(review.rootHeight)}")
+            PairRow(name = "Signed with", value = "this wallet's unshielded key")
+        }
+    } else {
+        FormSection {
+            if (withAmount) amount(review)
+            PairRow(name = "To", value = shortAddress(review.to), mono = true)
+            PairRow(
+                name = "Coins spent",
+                value = "${plural(review.inputs.size, "coin")} of ${units(review.inputs.fold("0") { sum, input -> addDecimal(sum, input.value) }, t.decimals)}",
+                valueID = "review-coins",
+            )
+            PairRow(name = "Change back to this wallet", value = review.change?.let { units(it, t.decimals) } ?: "none", valueID = "review-change")
+            PairRow(name = "Root stated", value = "of height ${int(review.rootHeight)}")
+        }
     }
 }
 
@@ -279,16 +328,22 @@ private fun reviewForm(review: SendReview) {
     val prover = LocalProver.current
     val transfer = LocalTransfer.current
     val scheme = LocalScheme.current
-    val t = tokenOf(review.type)
+    val t = review.token
     val node = trimmingSpaces(model.config.node)
     val server = model.config.proofServerInUse
     // At a proof server the proving material is not needed, nor its download waited for.
     val ready = (server != null || (prover.complete && !prover.downloading)) && node.isNotEmpty()
     FormList {
         figures(review)
-        FormSection(header = { Text("The coins it would spend") }) {
-            for (input in review.inputs) {
-                key(input.position) { PairRow(name = "Coin at position ${int(input.position)}", value = units(input.value, t.decimals)) }
+        FormSection(header = { Text(if (review.kind == SendKind.unshielded) "The outputs it would spend" else "The coins it would spend") }) {
+            if (review.kind == SendKind.unshielded) {
+                review.outputs.forEachIndexed { i, output ->
+                    key(i) { PairRow(name = "Output ${int(output.outputNo)} of ${output.intentHash.take(12)}…", value = units(output.value, t.decimals)) }
+                }
+            } else {
+                for (input in review.inputs) {
+                    key(input.position) { PairRow(name = "Coin at position ${int(input.position)}", value = units(input.value, t.decimals)) }
+                }
             }
         }
         FormSection(header = { Text(if (server == null) "On this device" else "At the proof server") }) {
@@ -323,11 +378,18 @@ private fun reviewForm(review: SendReview) {
  * set, where they are made.
  */
 private fun estimateText(review: SendReview, prover: ProverModel, server: String?): String {
-    // One proof a coin spent, one a new coin (the payment, the change), one for the Dust spend that pays the fee.
-    val proofs = review.inputs.size + (if (review.change == null) 1 else 2) + 1
+    // One proof a coin spent, one a new coin (the payment, the change), one for the Dust spend that pays the fee; an
+    // unshielded transfer's outputs need none (they are signed), so it has the Dust spend's alone.
+    val proofs = if (review.kind == SendKind.unshielded) 1 else review.inputs.size + (if (review.change == null) 1 else 2) + 1
     if (server != null) {
-        return "Sending proves ${plural(proofs, "proof")} at the proof server $server, which is given the coins' secret keys and the " +
-            "Dust secret key: it should be your own."
+        // An unshielded transfer's one proof is its Dust spend's: its outputs are signed on this device, and the
+        // unshielded key is not sent.
+        return if (review.kind == SendKind.unshielded) {
+            "Sending proves ${plural(proofs, "proof")} at the proof server $server, which is given the Dust secret key: it should be your own."
+        } else {
+            "Sending proves ${plural(proofs, "proof")} at the proof server $server, which is given the coins' secret keys and the " +
+                "Dust secret key: it should be your own."
+        }
     }
     val head = "Sending proves ${plural(proofs, "proof")} on this device"
     val e = prover.estimate(proofs = proofs)

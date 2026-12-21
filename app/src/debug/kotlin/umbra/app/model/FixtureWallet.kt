@@ -33,6 +33,7 @@ import umbra.wallet.ChainView
 import umbra.wallet.CoinView
 import umbra.wallet.CostTotals
 import umbra.wallet.DraftedTransfer
+import umbra.wallet.DraftedUnshieldedTransfer
 import umbra.wallet.DustView
 import umbra.wallet.FollowingStatus
 import umbra.wallet.HeldBytes
@@ -383,7 +384,10 @@ class FixtureWallet(private val server: String, private val options: WalletOptio
     override fun draft(request: TransferRequest, now: ULong): DraftedTransfer =
         throw WalletError("this fixture wallet's coins are made up, with no paths to a root: it cannot build a transfer")
 
-    override fun markSent(hash: String?, positions: List<Long>, chain: Long?) {}
+    override fun draftUnshielded(request: TransferRequest, now: ULong): DraftedUnshieldedTransfer =
+        throw WalletError("this fixture wallet's outputs and Dust are made up: it cannot build a transfer")
+
+    override fun markSent(hash: String?, positions: List<Long>, outputs: List<String>, chain: Long?) {}
 
     override fun record(transfer: SentTransfer) {}
 }

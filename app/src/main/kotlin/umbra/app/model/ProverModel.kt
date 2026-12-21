@@ -38,7 +38,6 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
-import umbra.wallet.DraftedTransfer
 import umbra.wallet.MaterialFileState
 import umbra.wallet.MaterialStore
 import umbra.wallet.ProofServer
@@ -46,6 +45,7 @@ import umbra.wallet.Prover
 import umbra.wallet.ProvingRequest
 import umbra.wallet.ProvingState
 import umbra.wallet.TestTransaction
+import umbra.wallet.UnprovedTransaction
 import umbra.wallet.WalletError
 import uniffi.ps_client.ProvingMaterial
 import uniffi.ps_client.prove
@@ -268,7 +268,7 @@ class ProverModel(context: Context) {
      * when one is given, after the requests made before it. The prover clears it when the request ends; the result is the
      * request's (`ended`), never written anywhere.
      */
-    fun proveTransfer(transfer: DraftedTransfer, label: String, proofs: Int, server: String? = null): UUID {
+    fun proveTransfer(transfer: UnprovedTransaction, label: String, proofs: Int, server: String? = null): UUID {
         val r = prover.submit(transfer, label = label, threads = threads, server = server?.let { ProofServer(it) })
         proofCounts[r.id] = proofs
         show(r)

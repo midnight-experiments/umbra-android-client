@@ -1,6 +1,7 @@
 // Reading a Midnight address: bech32m (BIP-350) with no length limit, its prefix and its bytes. The Send form checks
-// with it that an address is a shielded address of the wallet's network holding two 32-byte keys, as the web wallet's
-// page does with `@scure/base` (`shieldedAddressProblem` in `src/ui/main.ts`).
+// with it that an address is a shielded address of the wallet's network holding two 32-byte keys, or an unshielded
+// address of that network holding 32 bytes, as the web wallet's page does with `@scure/base` (`shieldedAddressProblem`
+// and `unshieldedAddressProblem` in `src/ui/main.ts`).
 //
 // Ported from the iOS wallet's App/UmbraWalletApp/Model/Bech32m.swift.
 
@@ -76,5 +77,21 @@ fun shieldedAddressProblem(text: String, network: String): String? {
         return "The address is not a shielded address of ${networkLabel(network)} (it starts with ${decoded.prefix})."
     }
     if (decoded.bytes.size != 64) return "The address does not hold a shielded address's two keys."
+    return null
+}
+
+/** The prefix of an unshielded address of `network`. */
+fun unshieldedAddressPrefix(network: String): String = if (network == "mainnet") "mn_addr" else "mn_addr_$network"
+
+/**
+ * What is wrong with `text` as an unshielded address of `network`; null when nothing is. The web wallet's
+ * `unshieldedAddressProblem`.
+ */
+fun unshieldedAddressProblem(text: String, network: String): String? {
+    val decoded = Bech32m.decode(text) ?: return "The address is not a Midnight address."
+    if (decoded.prefix != unshieldedAddressPrefix(network)) {
+        return "The address is not an unshielded address of ${networkLabel(network)} (it starts with ${decoded.prefix})."
+    }
+    if (decoded.bytes.size != 32) return "The address does not hold an unshielded address's 32 bytes."
     return null
 }

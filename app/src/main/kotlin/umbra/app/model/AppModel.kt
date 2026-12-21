@@ -105,6 +105,7 @@ data class UrlTest(val outcome: Outcome, val text: String) {
 /** The Send sheet: the form, then the review of its figures. Change it with `copy`. */
 data class SendState(
     val reviewing: Boolean = false,
+    /** The token chosen (`sendChoices`): a shielded token's type, or `u:` and an unshielded token's. */
     val type: String = "",
     val address: String = "",
     val amount: String = "",
@@ -760,8 +761,8 @@ class AppModel(context: Context) {
     }
 
     /**
-     * Review: checks the form, and shows the coins the transfer would spend and the change. While a request runs (the
-     * sync opening Send started, or another) it waits for it, so the coins it shows are that request's.
+     * Review: checks the form, and shows the coins or outputs the transfer would spend and the change. While a request
+     * runs (the sync opening Send started, or another) it waits for it, so the coins it shows are that request's.
      */
     fun reviewSend() {
         if (!sendSyncing && busy.isEmpty()) {
@@ -794,7 +795,7 @@ class AppModel(context: Context) {
     /** Max: every unit of the token the wallet can send now. */
     fun sendMax() {
         val view = state?.view ?: return
-        send = send.copy(amount = exactUnits(sumValues(spendableCoins(view, type = send.type)), tokenOf(send.type).decimals))
+        send = send.copy(amount = exactUnits(availableOf(view, choice = send.type), choiceToken(send.type).decimals))
     }
 
     // What the screens read.

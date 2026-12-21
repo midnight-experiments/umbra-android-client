@@ -4,8 +4,9 @@
 // the web wallet posts the unproved transaction to `/prove`, the app proves it on the device.
 //
 // - **A request** has an identifier and a state: waiting, proving, then done, failed or cancelled. It takes an unproved
-//   transaction (a transfer's `DraftedTransfer`, or one of the synthetic test transactions) and gives the proved, bound
-//   transaction and its hash (`transactionHash`, what the web wallet marks a transfer's spent coins with), or an error.
+//   transaction (a transfer's `DraftedTransfer` or `DraftedUnshieldedTransfer`, or one of the synthetic test
+//   transactions) and gives the proved, bound transaction and its hash (`transactionHash`, what the web wallet marks a
+//   transfer's spent coins with), or an error.
 //   It records the time the proofs took, the threads, the process's peak memory during the proofs, and the room the
 //   system reported for the app before they started.
 // - **One request at a time**, in the order they were made, on a thread of the prover's own: the prover's thread pools
@@ -52,7 +53,8 @@ import kotlin.concurrent.withLock
 
 /**
  * An unproved transaction the prover can take: its bytes reached only inside `withTransaction`, and zeroed by `clear`.
- * A transfer's `DraftedTransfer` (`send/Transfer.kt`) is one.
+ * A transfer's `DraftedTransfer` (`send/Transfer.kt`) is one, and so is an unshielded transfer's
+ * `DraftedUnshieldedTransfer` (`send/UnshieldedTransfer.kt`).
  */
 interface UnprovedTransaction {
     fun <T> withTransaction(body: (ByteArray) -> T): T

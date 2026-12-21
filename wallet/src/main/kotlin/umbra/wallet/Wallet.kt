@@ -983,6 +983,9 @@ class Wallet private constructor(
                     half.served = true
                     half.problem = null
                     see(read.height)
+                    // A transfer sent whose outputs now show spent, or that the chain can no longer take, frees its marks
+                    // (the web wallet's `#settleSent("unshielded")` after a read).
+                    settleSent(scope = SettleScope.unshielded)
                     UnshieldedSummary(served = true, read = read)
                 } catch (error: UnshieldedNotServed) {
                     half.served = false
@@ -1003,7 +1006,10 @@ class Wallet private constructor(
         }
     }
 
-    /** After a frame of the topic changed rows: they are saved now. */
+    /**
+     * The unshielded rows and their marks are saved now: after a frame of the topic changed rows, and after a transfer
+     * marked its outputs or took its marks off (`markSent`, `settleSent`).
+     */
     internal fun unshieldedChanged() {
         unshielded?.save()
     }

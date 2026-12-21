@@ -21,9 +21,9 @@
 //
 // The scan: the CPU's cores, one scanner for every wallet the model opens (the iOS app's Metal scan is not ported).
 //
-// Sending (plan 00068, phase 5): a transfer's steps that touch the wallet (its draft, the marks on the coins it spends,
-// its record) run in the same line of requests (`inLine`); the rest (the proofs, the node) is the Send sheet's
-// (`TransferModel`).
+// Sending (plan 00068, phase 5; unshielded transfers, spec 00099 Part 3): a transfer's steps that touch the wallet (its
+// draft, the marks on the coins or unshielded outputs it spends, its record) run in the same line of requests
+// (`inLine`); the rest (the proofs, the check, the node) is the Send sheet's (`TransferModel`).
 //
 // Following new heights: `follow` starts the wallet's `Follow` and its socket's loop on the model's thread, so the frames
 // and the requests take the wallet in turn. A sync runs on its user's request. The follower's own work, an incremental
@@ -60,6 +60,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import umbra.wallet.ClosableStorage
 import umbra.wallet.DraftedTransfer
+import umbra.wallet.DraftedUnshieldedTransfer
 import umbra.wallet.SentTransfer
 import umbra.wallet.CoreScanner
 import umbra.wallet.Follow
@@ -77,6 +78,7 @@ import umbra.wallet.WalletOptions
 import umbra.wallet.WalletView
 import umbra.wallet.currentMilliseconds
 import umbra.wallet.draft
+import umbra.wallet.draftUnshielded
 import umbra.wallet.markSent
 import umbra.wallet.record
 import umbra.wallet.secretOpensWallet
@@ -193,8 +195,17 @@ interface OpenWallet {
     /** The unproved transaction of a transfer of `request` from the last sync, at `now` (seconds since 1970). */
     fun draft(request: TransferRequest, now: ULong): DraftedTransfer
 
-    /** Marks the coins and the Dust chain a transfer spends with its hash, or takes the marks off (`hash` null). */
-    fun markSent(hash: String?, positions: List<Long>, chain: Long?)
+    /**
+     * The unproved transaction of an unshielded transfer of `request` from the unshielded outputs last read, at `now`
+     * (seconds since 1970).
+     */
+    fun draftUnshielded(request: TransferRequest, now: ULong): DraftedUnshieldedTransfer
+
+    /**
+     * Marks the coins (by position), the unshielded outputs (by "intent hash/output number") and the Dust chain a
+     * transfer spends with its hash, or takes the marks off (`hash` null).
+     */
+    fun markSent(hash: String?, positions: List<Long>, outputs: List<String>, chain: Long?)
 
     /** Keeps a transfer's record (a new one, or one with the same hash replaced). */
     fun record(transfer: SentTransfer)
@@ -234,7 +245,10 @@ class LiveWallet(val wallet: Wallet) : OpenWallet {
 
     override fun draft(request: TransferRequest, now: ULong): DraftedTransfer = wallet.draft(request, now)
 
-    override fun markSent(hash: String?, positions: List<Long>, chain: Long?) = wallet.markSent(hash, positions, chain)
+    override fun draftUnshielded(request: TransferRequest, now: ULong): DraftedUnshieldedTransfer = wallet.draftUnshielded(request, now)
+
+    override fun markSent(hash: String?, positions: List<Long>, outputs: List<String>, chain: Long?) =
+        wallet.markSent(hash, positions = positions, outputs = outputs, chain = chain)
 
     override fun record(transfer: SentTransfer) = wallet.record(transfer)
 }

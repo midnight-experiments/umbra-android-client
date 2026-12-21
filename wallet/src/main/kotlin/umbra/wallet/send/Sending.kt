@@ -2,10 +2,15 @@
 // them (`src/send/transfer.ts`, `umbra-web-client` 3ba6dfb), over the node's client (`Node.kt`):
 //
 // 1. **The root against the node** (`checkRoot`): the node's chain is the wallet's (its genesis), and its own Zswap root
-//    after the block of the wallet's last sync is the root the transfer's paths lead to.
+//    after the block of the wallet's last sync is the root the transfer's paths lead to. An unshielded transfer states no
+//    root, since no shielded path is involved: only the genesis is compared (`checkGenesis`).
 // 2. The proofs: the app's prover (`Prover`), where the web wallet posts to a proof server. The web wallet then checks
-//    the finished transaction with the ledger package against a blank state (`checkWellFormed`); the Rust library has no
-//    binding for that check, and the node's verdict below checks the same and more, so it is not ported.
+//    the finished transaction with the ledger package against a blank state (`checkWellFormed`). The app makes that
+//    check, with the Rust library's `checkWellFormed`, for an unshielded transfer: it refuses with the ledger's reason,
+//    before the node is asked, one that is unbalanced, wrongly signed or over a limit. A NIGHT transfer of several
+//    outputs that costs more to dismiss than the ledger allows is refused earlier, by the draft, before any proof (spec
+//    00099, decision 3); this check stays as the last guard. A shielded transfer goes to the node's verdict below
+//    without it, as before: that verdict checks the same and more.
 // 3. **The node's verdict** (`nodeVerdict`, a read: nothing is submitted).
 // 4. **The submission** (`submitTransaction`), refused here when the transfer's Dust spend is already past the time the
 //    chain takes it (`checkStillGood`), as `submitPrepared` refuses it.
@@ -32,15 +37,20 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+/** The node's chain is the wallet's: its genesis is `genesis` (hex). Throws the web wallet's words otherwise. */
+suspend fun checkGenesis(node: NodeConnection, genesis: String) {
+    val theirs = genesisHash(node)
+    if (theirs != genesis) {
+        throw WalletError("the node's chain (genesis ${theirs.take(16)}…) is not the wallet's (${genesis.take(16)}…)")
+    }
+}
+
 /**
  * The web wallet's "Root against the node": the node's genesis is `genesis` (hex), and its Zswap root after the block
  * at `height` is `root` (32 bytes, little-endian). Throws the web wallet's words otherwise.
  */
 suspend fun checkRoot(node: NodeConnection, genesis: String, height: Long, root: ByteArray) {
-    val theirs = genesisHash(node)
-    if (theirs != genesis) {
-        throw WalletError("the node's chain (genesis ${theirs.take(16)}…) is not the wallet's (${genesis.take(16)}…)")
-    }
+    checkGenesis(node, genesis = genesis)
     val nodeRoot = zswapRootAt(node, height = height) ?: throw WalletError("the node has no block at height $height yet")
     if (!nodeRoot.contentEquals(root)) throw WalletError("the node's Zswap root after height $height is not the one the wallet's paths lead to")
 }

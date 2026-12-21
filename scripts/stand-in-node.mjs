@@ -34,7 +34,9 @@
 //   /silent-submit  every read and validation answered (valid); a submission never answered
 //
 // Each request is a line of `--log`: the path, the method, its parameters (a long text replaced by its length and
-// SHA-256), and for a validation or a submission the SHA-256 of the extrinsic it carries.
+// SHA-256), and for a validation or a submission the SHA-256 of the extrinsic it carries. A plain GET of
+// `/__stand-in/log` on the same port answers the log's lines, for a test on an emulator, which cannot read this Mac's
+// files (the app's dApp tests, spec 00104, Part 4); any other plain request is answered 426.
 // Copied from the iOS wallet's scripts/ (umbra-ios-client 70365fb with the route names of UmbraDB 07fe26334).
 
 import { createHash } from "node:crypto";
@@ -119,6 +121,17 @@ function wsFrame(opcode, payload) {
 }
 
 const server = createServer((req, res) => {
+  if (req.method === "GET" && (req.url ?? "").split("?")[0] === "/__stand-in/log") {
+    let text = "";
+    try {
+      text = readFileSync(values.log, "utf8");
+    } catch {
+      // No request logged yet.
+    }
+    res.writeHead(200, { "content-type": "application/x-ndjson", "cache-control": "no-store" });
+    res.end(text);
+    return;
+  }
   res.writeHead(426, { "content-type": "text/plain" });
   res.end("a WebSocket only\n");
 });

@@ -10,6 +10,12 @@
 // socket's record connected, a delay of 5 blocks before a private read, and one coin found 2 heights ago and waiting
 // for it), for the incoming banner's "in N blocks" and the status while following.
 //
+// With the Wallet screen's switch turned on (`WalletOptions.unshielded`) it shows made-up unshielded outputs too: three
+// of NIGHT (one unspent, one in a transfer sent and not seen yet, one spent) and one of another token type, as one read
+// of the routes would give them. `-UmbraUITestFixtureUnshielded <case>` shows another state instead: `notServed` (the
+// server answers `404` for `mod-unshielded`), `problem` (the last read failed, an earlier read's outputs kept) or
+// `alone` (the server serves `mod-unshielded` and neither sync module).
+//
 // Its coins are made up, so it cannot build a transfer: the Send sheet's review works, and Send now says why it goes no
 // further. The UI tests of sending use the transfer fixture (`TransferFixture.kt`), whose chain is made up too but
 // whole. Its sync takes 0.3 s, or the seconds `-UmbraUITestFixtureSyncSeconds <s>` gives, so a test can see the sync
@@ -25,8 +31,12 @@ import umbra.client.JSONNumber
 import umbra.client.JSONValue
 import umbra.wallet.ChainView
 import umbra.wallet.CoinView
+import umbra.wallet.ConnectorError
+import umbra.wallet.ConnectorErrorCode
 import umbra.wallet.CostTotals
+import umbra.wallet.DraftedDappBalance
 import umbra.wallet.DraftedTransfer
+import umbra.wallet.DraftedUnshieldedTransfer
 import umbra.wallet.DustView
 import umbra.wallet.FollowingStatus
 import umbra.wallet.HeldBytes
@@ -34,6 +44,7 @@ import umbra.wallet.PhaseCost
 import umbra.wallet.RequestLog
 import umbra.wallet.ScanMeasurement
 import umbra.wallet.SentTransfer
+import umbra.wallet.Served
 import umbra.wallet.Scanner
 import umbra.wallet.SocketFrameView
 import umbra.wallet.SocketMessageView
@@ -44,6 +55,12 @@ import umbra.wallet.Storage
 import umbra.wallet.SyncReport
 import umbra.wallet.TableView
 import umbra.wallet.TokenBalance
+import umbra.wallet.UnshieldedBalance
+import umbra.wallet.UnshieldedOutputView
+import umbra.wallet.UnshieldedRead
+import umbra.wallet.UnshieldedReadView
+import umbra.wallet.UnshieldedTopicState
+import umbra.wallet.UnshieldedView
 import umbra.wallet.WalletAddressesView
 import umbra.wallet.WalletError
 import umbra.wallet.WalletOptions
@@ -52,6 +69,8 @@ import umbra.wallet.addressesView
 import umbra.wallet.currentMilliseconds
 import umbra.wallet.isoString
 import umbra.wallet.keysFromSecret
+import umbra.wallet.multiplyDecimal
+import umbra.wallet.nightTokenType
 import umbra.wallet.preprodGenesis
 import uniffi.ps_client.TransferRequest
 
@@ -68,6 +87,9 @@ class FixtureWallet(private val server: String, private val options: WalletOptio
         private const val usdc = "a5c902be8fff1a0c3f10a926b24c3eaa8a93215535915b5af47d2c6a59febab5"
         private const val pss = "ccfdc19774aea0e419bc53a6e65e0d13792e858dde64c7383ca4586aebb96975"
         private const val eth = "087d1d5d35316e7e25a1b069ac302742547d784f46410deb4d20266fd3ea9f1f"
+
+        /** A made-up unshielded token type that is not NIGHT. */
+        val otherUnshieldedType: String = hex("unshielded token")
     }
 
     private val addresses: WalletAddressesView
@@ -85,6 +107,12 @@ class FixtureWallet(private val server: String, private val options: WalletOptio
 
     /** Whether the made-up following's coin is due for its private read (`-UmbraUITestFixtureReadDue`): a delay of 0. */
     private val readDue = LaunchArguments.contains("-UmbraUITestFixtureReadDue")
+
+    /**
+     * The state of the unshielded outputs shown, when the wallet reads them (`-UmbraUITestFixtureUnshielded <case>`):
+     * `notServed`, `problem` or `alone`; anything else, a read that passed.
+     */
+    private val unshieldedCase: String = LaunchArguments.value("-UmbraUITestFixtureUnshielded") ?: ""
 
     init {
         val keys = keysFromSecret(mnemonic)
@@ -115,6 +143,50 @@ class FixtureWallet(private val server: String, private val options: WalletOptio
                 coin(70_030, eth, "10000000000000000", pathHeight = null),
             )
         }
+
+    /**
+     * The made-up unshielded outputs, as the wallet's view gives them; null while the wallet does not read them (the
+     * switch off) or has nothing synced.
+     */
+    private fun unshielded(synced: Boolean): UnshieldedView? {
+        val address = addresses.unshielded
+        if (!options.unshielded || address == null) return null
+        fun output(name: String, type: String, value: String, at: Long, spentAt: Long? = null, sentIn: String? = null) = UnshieldedOutputView(
+            intentHash = hex("intent $name"), outputNo = 0, type = type, value = value, height = at, txIndex = 1,
+            blockTime = "2026-11-30T12:00:00.000Z", spent = spentAt != null, spentHeight = spentAt, spentTransaction = spentAt?.let { 2L },
+            sentIn = sentIn,
+        )
+        val outputs = listOf(
+            output("a", nightTokenType, "4000000000", at = height - 900),
+            output("b", nightTokenType, "1000000000", at = height - 500, sentIn = hex("transfer")),
+            output("c", nightTokenType, "250000000", at = height - 2000, spentAt = height - 100),
+            output("d", otherUnshieldedType, "42", at = height - 50),
+        )
+        val balances = listOf(
+            UnshieldedBalance(type = nightTokenType, value = "5000000000", spendable = "4000000000"),
+            UnshieldedBalance(type = otherUnshieldedType, value = "42", spendable = "42"),
+        )
+        val at = isoString(milliseconds = currentMilliseconds())
+        return when (unshieldedCase) {
+            "notServed" ->
+                UnshieldedView(address = address, served = if (synced) false else null, problem = null, height = null, outputs = emptyList(), balances = emptyList())
+            "problem" -> UnshieldedView(
+                address = address, served = true, problem = if (synced) "HTTP 500 internal: made up by the fixture" else null,
+                height = if (synced) height - 10 else null, outputs = if (synced) outputs else emptyList(), balances = if (synced) balances else emptyList(),
+            )
+            else -> {
+                if (!synced) {
+                    return UnshieldedView(address = address, served = null, problem = null, height = null, outputs = emptyList(), balances = emptyList())
+                }
+                // With `alone`, a height of its own: the status shows the unshielded rows' height when no sync module is served.
+                val h = if (unshieldedCase == "alone") height - 3 else height
+                UnshieldedView(
+                    address = address, served = true, problem = null, height = h, outputs = outputs, balances = balances, inStep = following,
+                    lastRead = UnshieldedReadView(read = UnshieldedRead(kind = "outputs", pages = 2, rows = 4, changed = 4, height = h), at = at),
+                )
+            }
+        }
+    }
 
     private fun chain(index: Long, steps: Long): ChainView = ChainView(
         index = index, firstPosition = 20_000 + index, position = 20_000 + index + steps * 1000, steps = steps, status = "checked",
@@ -162,17 +234,22 @@ class FixtureWallet(private val server: String, private val options: WalletOptio
         }
 
     override fun currentState(version: Int, scanSetup: String?): WalletState {
-        val coins = this.coins
+        // A server with `mod-unshielded` alone: neither sync module is served, and nothing of them is held.
+        val alone = options.unshielded && unshieldedCase == "alone"
+        val coins = if (alone) emptyList() else this.coins
         val balances = ArrayList<TokenBalance>()
         for (c in coins.filter { !it.spent }) {
             val i = balances.indexOfFirst { it.type == c.type }
             if (i >= 0) balances[i] = TokenBalance(type = c.type, value = addDecimal(balances[i].value, c.value)) else balances.add(TokenBalance(c.type, c.value))
         }
         val synced = reports.isNotEmpty() && !forgotten
+        val chains = if (synced && !alone) listOf(chain(1051, steps = 0), chain(1052, steps = 42)) else emptyList()
+        // The cap as the library's view gives it: the NIGHT behind each chain not spent, times the ratio below.
+        val cap = chains.filter { it.nightSpentTime == null }.fold("0") { total, c -> addDecimal(total, multiplyDecimal(c.nightValue, 5_000_000_000uL)) }
         val dust = DustView(
-            height = if (synced) height else null, blockTime = "2026-12-01T00:00:00Z", eraFirstHeight = 3_400_000,
-            chains = if (synced) listOf(chain(1051, steps = 0), chain(1052, steps = 42)) else emptyList(),
-            balance = if (synced) "50000000000000000000" else "0", at = isoString(milliseconds = currentMilliseconds()), pending = 0,
+            height = if (synced && !alone) height else null, blockTime = "2026-12-01T00:00:00Z", eraFirstHeight = 3_400_000,
+            chains = chains, balance = if (synced && !alone) "50000000000000000000" else "0", cap = cap,
+            at = isoString(milliseconds = currentMilliseconds()), pending = 0,
         )
         val parameters = JSONValue.`object`(
             listOf(
@@ -191,7 +268,8 @@ class FixtureWallet(private val server: String, private val options: WalletOptio
         )
         val view = WalletView(
             walletId = walletId, server = server, network = options.network, addresses = addresses, genesis = preprodGenesis,
-            shieldedHeight = if (synced) height else null, shieldedBlockTime = "2026-12-01T00:00:00Z", entries = if (synced) 76_098 else 0,
+            shieldedHeight = if (synced && !alone) height else null, shieldedBlockTime = "2026-12-01T00:00:00Z",
+            entries = if (synced && !alone) 76_098 else 0,
             coins = if (synced) coins else emptyList(), balances = if (synced) balances.toList() else emptyList(), pending = 0, dust = dust,
             parameters = if (synced) parameters else null, prover = options.prover, node = options.node, feeReady = synced,
             tables = if (synced) {
@@ -209,6 +287,8 @@ class FixtureWallet(private val server: String, private val options: WalletOptio
                 HeldBytes("dust: spend file", if (synced) 1_974_647 else 0),
             ),
             padding = options.sync.padding.rawValue,
+            served = if (alone && synced) Served(shielded = false, dust = false) else Served(),
+            unshielded = unshielded(synced = synced),
         )
         if (!following || !synced) {
             return WalletState(
@@ -252,11 +332,13 @@ class FixtureWallet(private val server: String, private val options: WalletOptio
             url = "ws://127.0.0.1:10540", state = SocketState.connected, since = at, topics = listOf("shielded.generations", "dust.generations"),
             frames = 2, bytes = 907, gaps = 0, shieldedHeight = h + 2, dustHeight = h + 2, inStep = true, tailReads = 0, steps = 0, log = log,
             lastFrame = "{\"type\":\"height\",\"height\":\"${h + 3}\",\"messages\":[…]} (made up)",
+            unshieldedTopic = if (v.unshielded?.served == true) UnshieldedTopicState.subscribed else UnshieldedTopicState.none,
+            unshieldedHeight = v.unshielded?.height,
         )
         return v.copy(
             entries = v.entries + 3, pending = 1,
             following = FollowingStatus(connected = true, inStep = true, shieldedHeight = h + 2, dustHeight = h + 2, frames = 2, gaps = 0),
-            socket = socket, readDelay = if (readDue) 0 else 5, readIn = if (readDue) 0 else 3,
+            socket = socket, readDelay = if (readDue) 0 else 5, readIn = if (readDue) 0 else 3, unshielded = v.unshielded?.with(socket = socket),
         )
     }
 
@@ -309,7 +391,13 @@ class FixtureWallet(private val server: String, private val options: WalletOptio
     override fun draft(request: TransferRequest, now: ULong): DraftedTransfer =
         throw WalletError("this fixture wallet's coins are made up, with no paths to a root: it cannot build a transfer")
 
-    override fun markSent(hash: String?, positions: List<Long>, chain: Long?) {}
+    override fun draftUnshielded(request: TransferRequest, now: ULong): DraftedUnshieldedTransfer =
+        throw WalletError("this fixture wallet's outputs and Dust are made up: it cannot build a transfer")
+
+    override fun markSent(hash: String?, positions: List<Long>, outputs: List<String>, chain: Long?) {}
 
     override fun record(transfer: SentTransfer) {}
+
+    override fun draftDappBalance(transaction: ByteArray, now: ULong): DraftedDappBalance =
+        throw ConnectorError(ConnectorErrorCode.insufficientFunds, "this fixture wallet's Dust is made up: it cannot pay a fee")
 }

@@ -3,7 +3,9 @@
 // `testProver` in `src/ui/main.ts`):
 //
 // - the UmbraDB server: the ledger parameters, each sync module's manifest with its genesis against the one expected,
-//   and a subscription to the topics over its WebSocket, closed once the server takes it;
+//   the unshielded outputs' route asked with no address (a served module refuses that `400`, so no address is named),
+//   and a subscription to the topics over its WebSocket, closed once the server takes it. A module the server does not
+//   serve (`404`) is named as absent and is not a failure, unless it serves none of the three;
 // - the node: its chain's name, its genesis against the one expected and its finalized height, over JSON-RPC on a
 //   WebSocket (nothing is submitted);
 // - the proof server (Android's own, as the web wallet's: the iOS app has none): its version and whether it takes jobs
@@ -19,6 +21,7 @@
 package umbra.app
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -74,8 +77,18 @@ object AddressTests {
 
     private fun root(base: String): String = trimmingSpacesAndNewlines(base).trimEnd('/')
 
-    /** The body of a `GET`, as text. */
+    /** The status and the body of a `GET` (Swift's named tuple). */
+    private data class StatusText(val status: Int, val text: String)
+
+    /** The body of a `GET`, as text; a status outside 200–299 is a failure. */
     private suspend fun getText(address: String, redirects: Boolean = true): String {
+        val answer = getStatus(address, redirects)
+        if (answer.status !in 200 until 300) throw Failure("HTTP ${answer.status}")
+        return answer.text
+    }
+
+    /** The status and the body of a `GET`, whatever the status. */
+    private suspend fun getStatus(address: String, redirects: Boolean = true): StatusText {
         val url = address.toHttpUrlOrNull() ?: throw Failure("not an HTTP address (http:// or https://)")
         plainTextRefusal(address)?.let { throw Failure(it) }
         val response = try {
@@ -86,9 +99,8 @@ object AddressTests {
             throw Failure("unreachable: ${e.message ?: e.javaClass.simpleName}")
         }
         response.use { r ->
-            if (r.code !in 200 until 300) throw Failure("HTTP ${r.code}")
             return try {
-                r.body?.bytes()?.decodeToString() ?: ""
+                StatusText(r.code, r.body?.bytes()?.decodeToString() ?: "")
             } catch (e: InterruptedIOException) {
                 throw Failure("no answer in $timeoutSeconds s")
             } catch (e: IOException) {
@@ -126,12 +138,19 @@ object AddressTests {
     }
 
     /** A WebSocket opened for one exchange, as the exchange sees it: it sends texts and reads them. */
-    class Socket internal constructor(private val socket: WebSocket, private val frames: Channel<Result<String>>) {
+    class Socket internal constructor(
+        private val socket: WebSocket,
+        private val frames: Channel<Result<String>>,
+        private val open: CompletableDeferred<Unit>,
+    ) {
         fun send(text: String) {
             if (!socket.send(text)) throw IOException("the socket is closed")
         }
 
         suspend fun receiveText(): String = frames.receive().getOrThrow()
+
+        /** Returns once the server has taken the socket (its upgrade answered); throws if it failed or closed first. */
+        suspend fun opened() = open.await()
     }
 
     /**
@@ -147,9 +166,14 @@ object AddressTests {
         } ?: throw Failure("not a WebSocket address (ws:// or wss://)")
         plainTextRefusal(address)?.let { throw Failure(it) }
         val frames = Channel<Result<String>>(Channel.UNLIMITED)
+        val open = CompletableDeferred<Unit>()
         val socket = client.newWebSocket(
             Request.Builder().url(url).build(),
             object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    open.complete(Unit)
+                }
+
                 override fun onMessage(webSocket: WebSocket, text: String) {
                     frames.trySend(Result.success(text))
                 }
@@ -159,16 +183,19 @@ object AddressTests {
                 }
 
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                    frames.trySend(Result.failure(IOException("the socket was closed ($code)")))
+                    val closed = IOException("the socket was closed ($code)")
+                    frames.trySend(Result.failure(closed))
+                    open.completeExceptionally(closed)
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     frames.trySend(Result.failure(t))
+                    open.completeExceptionally(t)
                 }
             },
         )
         try {
-            return withTimeout(timeoutSeconds * 1000) { exchange(Socket(socket, frames)) }
+            return withTimeout(timeoutSeconds * 1000) { exchange(Socket(socket, frames, open)) }
         } catch (e: TimeoutCancellationException) {
             socket.cancel()
             throw Failure("no answer in $timeoutSeconds s")
@@ -188,28 +215,55 @@ object AddressTests {
 
     /**
      * The UmbraDB server: the ledger parameters (`/chain/parameters`), each sync module's manifest under its area
-     * (`/shielded/manifest`, `/dust/manifest`), and a subscription to `shielded.generations`. What it reports names the
-     * modules.
+     * (`/shielded/manifest`, `/dust/manifest`), the unshielded outputs' route with no address (`/unshielded/outputs`),
+     * and a subscription to a topic of a module it serves. What it reports names the modules; one that answers `404` is
+     * reported as absent, and the test fails only when all three are.
      */
     suspend fun server(base: String, genesis: String): String {
         val r = root(base)
         val parameters = json(getText("$r/chain/parameters"), "the ledger parameters")
-        val shielded = json(getText("$r/shielded/manifest"), "mod-shielded")
-        val height = parameters["height"].text()?.toLongOrNull()
-            ?: (shielded["height"] as? JsonPrimitive)?.takeIf { !it.isString }?.longOrNull ?: 0
-        val parts = arrayListOf("height ${int(height)}", sameGenesis(shielded["genesis"].text() ?: "", genesis), "mod-shielded answers")
-        try {
-            json(getText("$r/dust/manifest"), "mod-dust")
-            parts.add("mod-dust answers")
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            parts.add("no mod-dust ($e)")
+
+        /**
+         * A module's answer: null when it is not served (`404`); any other status but those `served` names is the test's
+         * failure. A served module's `200` is read as JSON; another status it is known by gives an empty object.
+         */
+        suspend fun module(path: String, what: String, served: Set<Int> = setOf(200)): JsonObject? {
+            val answer = getStatus("$r/$path")
+            if (answer.status == 404) return null
+            if (answer.status !in served) throw Failure("$what: HTTP ${answer.status}")
+            return if (answer.status == 200) json(answer.text, what) else JsonObject(emptyMap())
         }
+        val shielded = module("shielded/manifest", "mod-shielded")
+        val parts = ArrayList<String>()
+        val height = parameters["height"].text()?.toLongOrNull()
+            ?: (shielded?.get("height") as? JsonPrimitive)?.takeIf { !it.isString }?.longOrNull
+        if (height != null) parts.add("height ${int(height)}")
+        if (shielded != null) {
+            parts += listOf(sameGenesis(shielded["genesis"].text() ?: "", genesis), "mod-shielded answers")
+        } else {
+            parts.add("no mod-shielded (shielded tokens unavailable)")
+        }
+        val dust = module("dust/manifest", "mod-dust")
+        parts.add(if (dust == null) "no mod-dust (Dust unavailable)" else "mod-dust answers")
+        // A request with no address: the module refuses it `400`, which says it is served, and names no address.
+        val unshielded = module("unshielded/outputs", "mod-unshielded", served = setOf(200, 400))
+        parts.add(if (unshielded == null) "no mod-unshielded" else "mod-unshielded answers")
+        if (shielded == null && dust == null && unshielded == null) {
+            throw Failure("${parts.joinToString("; ")}: it serves none of the wallet's modules")
+        }
+        // The WebSocket: a topic of a module it serves, or, with `mod-unshielded` alone, the socket's opening (its topic
+        // takes the wallet's address, which this test does not have).
+        val topic = if (shielded != null) "shielded.generations" else if (dust != null) "dust.generations" else null
         val socketAddress = r.replace(Regex("^http"), "ws")
         try {
             withSocket(socketAddress) { socket ->
-                socket.send("{\"type\":\"subscribe\",\"topics\":[\"shielded.generations\"]}")
+                if (topic == null) {
+                    // Opened when the server answers the upgrade (`onOpen`): OkHttp sends no ping on demand, the iOS
+                    // app's sign that the socket is open.
+                    socket.opened()
+                    return@withSocket
+                }
+                socket.send("{\"type\":\"subscribe\",\"topics\":[\"$topic\"]}")
                 while (true) {
                     val text = socket.receiveText()
                     val frame = (try {
@@ -225,7 +279,7 @@ object AddressTests {
         } catch (e: Exception) {
             throw Failure("${parts.joinToString("; ")}; but the topics' WebSocket at $socketAddress: $e")
         }
-        parts.add("the topics' WebSocket subscribes")
+        parts.add(if (topic == null) "the topics' WebSocket opens" else "the topics' WebSocket subscribes")
         return parts.joinToString("; ")
     }
 

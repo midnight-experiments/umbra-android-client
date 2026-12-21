@@ -5,6 +5,7 @@
 // the background time asked for and given back once a proof, and not again when the system ended it; the transaction
 // cleared whatever the outcome; the threads.
 // Also the two test transactions (phase 1's, by their SHA-256) and the hash binding.
+// Android's own: a request's own proving function, hash and memory (spec 00099, Part 4), which the Swift does not test.
 //
 // No proof is made here: `MaterialStoreTests.kt`'s `ProverLiveTests` proves with the Rust library's prover.
 // Ported from the iOS wallet's `Tests/UmbraWalletTests/ProverTests.swift`.
@@ -333,6 +334,59 @@ class ProverTests {
         // The rule is the app's figure, not a constant: 400 MiB is room enough for a proof said to need 300 MiB.
         val smaller = Prover(neededMemory = 300uL shl 20, prove = stand(), hash = { "h" }, system = system(room = 400uL shl 20))
         assertEquals(ProvingState.done, awaited(smaller.ended(smaller.submit(HeldTransaction(), label = "x").id)).state)
+    }
+
+    /**
+     * Android's own (the Swift has no test of it): a request's own `prove`, `hash` and `neededMemory` stand for the
+     * prover's for that request alone (spec 00099, Part 4: a dApp's fee intent proved without being sealed, a circuit's
+     * proof with no hash), each falling back to the prover's when not given; the requests without them keep the
+     * prover's.
+     */
+    @Test
+    fun testARequestsOwnProveHashAndMemoryStandForTheProversOwn(): Unit = runBlocking {
+        val calls = SystemLog()
+        val own = SystemLog()
+        val prover = Prover(neededMemory = needed, prove = stand(calls = calls), hash = { "hash of ${it.size} bytes" }, system = system(room = 400uL shl 20))
+        val transaction = HeldTransaction()
+        val fee = awaited(
+            prover.ended(
+                prover.submit(
+                    transaction, label = "fee", threads = 2,
+                    prove = Prover.ProveFunction { bytes, threads ->
+                        own.add("own ${bytes.size} bytes, $threads threads")
+                        bytes + bytes
+                    },
+                    // A plain lambda converts to the request's own function too.
+                    hash = { "" }, neededMemory = 300uL shl 20,
+                ).id,
+            ),
+        )
+        assertEquals(ProvingState.done, fee.state)
+        assertArrayEquals(byteArrayOf(1, 2, 3, 4, 1, 2, 3, 4), fee.proved)
+        assertEquals("", fee.hash)
+        assertEquals(listOf("own 4 bytes, 2 threads"), own.all)
+        assertTrue("the prover's own function is not called", calls.all.isEmpty())
+        assertFalse(transaction.held)
+        // The next request has none of its own: the prover's figure (570 MiB) refuses it in 400 MiB.
+        val next = awaited(prover.ended(prover.submit(HeldTransaction(), label = "x").id))
+        assertEquals(ProvingState.failed, next.state)
+
+        // A request's own memory refuses it where the prover's would not.
+        val roomy = Prover(neededMemory = needed, prove = stand(calls = calls), hash = { "h" }, system = system(room = 600uL shl 20))
+        val circuit = awaited(roomy.ended(roomy.submit(HeldTransaction(), label = "circuit", neededMemory = 2048uL shl 20).id))
+        assertEquals(ProvingState.failed, circuit.state)
+        assertEquals(
+            "Android leaves this app 600 MiB of memory and a proof needs about 2048 MiB: nothing was proved. " +
+                "Close other apps and try again.",
+            circuit.error,
+        )
+        assertTrue(calls.all.isEmpty())
+        // Its own hash alone: the prover's function proves, the request's hash names the result.
+        val hashed = awaited(roomy.ended(roomy.submit(HeldTransaction(), label = "x", hash = Prover.HashFunction { "own hash" }).id))
+        assertEquals(ProvingState.done, hashed.state)
+        assertArrayEquals(byteArrayOf(4, 3, 2, 1), hashed.proved)
+        assertEquals("own hash", hashed.hash)
+        assertEquals(listOf("prove 4 bytes, ${Prover.defaultThreads} threads"), calls.all)
     }
 
     @Test

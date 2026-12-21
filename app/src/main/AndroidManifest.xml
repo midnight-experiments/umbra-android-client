@@ -15,8 +15,11 @@
         android:networkSecurityConfig="@xml/network_security_config"
         android:supportsRtl="true"
         android:theme="@style/Theme.UmbraWallet">
+        <!-- The activity handles a turn, a new screen size or layout, a keyboard and night mode itself: none of them
+             recreates it, so none recreates the dApp modal's WebView and ends its session (spec 00104, Part 4). -->
         <activity
             android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode"
             android:exported="true"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>

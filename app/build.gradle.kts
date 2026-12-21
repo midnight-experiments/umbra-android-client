@@ -81,6 +81,9 @@ dependencies {
     implementation("net.java.dev.jna:jna:5.15.0@aar")
     // The Test buttons' requests (`AddressTests`) and the local-address check read addresses as OkHttp does.
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // The dApp modal's WebView: the connector's script at each document's start and its message listener (spec 00104,
+    // Part 4), which the platform's `WebView` gives no API for.
+    implementation("androidx.webkit:webkit:1.12.1")
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
     testImplementation("junit:junit:4.13.2")

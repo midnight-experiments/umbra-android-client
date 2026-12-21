@@ -173,7 +173,7 @@ class RouteNamesTests {
         val wallet = Wallet.open(server = followServer, secret = followPhrase, storage = MemoryStorage())
         val follow = wallet.follow()
         wallet.filesAt = FilesAt(100, 100)
-        assertEquals("{\"type\":\"subscribe\",\"topics\":[\"shielded.generations\",\"dust.generations\"]}", follow.opened())
+        assertEquals(listOf("{\"type\":\"subscribe\",\"topics\":[\"shielded.generations\",\"dust.generations\"]}"), follow.opened())
         assertEquals(listOf("shielded.generations", "dust.generations"), follow.socketView.topics)
         val entry = "11".repeat(36)
         follow.received(oldFrame(101, commitments = entry))
@@ -196,7 +196,7 @@ class RouteNamesTests {
     @Test
     fun testAWalletWithNoDustSubscribesToTheShieldedTopicAlone() {
         val wallet = Wallet.withKeys(server = followServer, keys = keysFromSecret(followPhrase), options = WalletOptions(dust = false), storage = MemoryStorage())
-        assertEquals("{\"type\":\"subscribe\",\"topics\":[\"shielded.generations\"]}", wallet.follow().opened())
+        assertEquals(listOf("{\"type\":\"subscribe\",\"topics\":[\"shielded.generations\"]}"), wallet.follow().opened())
     }
 }
 

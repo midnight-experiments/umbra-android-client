@@ -2,10 +2,11 @@
 // (`scripts/stand-in-server.mjs --control`, started by `scripts/app-stand-in-tests.sh`; the tests are skipped unless
 // `STAND_IN` names it): a first sync held at two of its requests (the commitments file, then the ledger parameters, its
 // last) shows "Syncing", a bar whose value is larger at the later hold and the phases under way (the shielded and Dust
-// halves run at the same time), then the balances; a first sync whose shielded requests fail (with nothing shielded
-// synced the Wallet screen has nothing to show; a Dust half that fails alone leaves the shielded result, plan 00072 task
-// 6.6) shows its reason and Try again, and no bar, and Try again syncs once the requests answer. The wallet is the BIP-39
-// test phrase of zero entropy (public). What each read is written to `CHECKS/first-sync.txt`, the screenshots to `SHOTS`.
+// halves run at the same time), then the balances; a first sync whose shielded and unshielded requests fail (with
+// nothing shielded synced and no unshielded rows the Wallet screen has nothing to show; a Dust half that fails alone
+// leaves the shielded result, plan 00072 task 6.6) shows its reason and Try again, and no bar, and Try again syncs once
+// the requests answer. The wallet is the BIP-39 test phrase of zero entropy (public). What each read is written to
+// `CHECKS/first-sync.txt`, the screenshots to `SHOTS`.
 //
 // Ported from the iOS wallet's App/UmbraWalletAppUITests/FirstSyncUITests.swift.
 
@@ -77,14 +78,18 @@ class FirstSyncUITests : WalletUITest() {
 
     /**
      * A first sync whose shielded requests are all closed without an answer: its reason and Try again, no bar; once they
-     * answer, Try again syncs and the balances show.
+     * answer, Try again syncs and the balances show. The unshielded tokens, read from the first sync, count as something
+     * synced (their rows show beside the failure), so their requests fail too.
      */
     @Test
     fun testFirstSyncFailsThenTryAgain() {
         launch(fixture = false)
         configureStandIn(persist = false, follow = false)
-        control("mark", body = "first sync, the shielded routes failing")
+        control("mark", body = "first sync, the shielded and unshielded routes failing")
         control("fail", body = """{"prefix":"/shielded/"}""")
+        control("fail", body = """{"prefix":"/unshielded/"}""")
+        // The stand-in serves the whole suite: the failures end with this test, whatever happens (the iOS test's teardown
+        // block; here the base class clears what `fail` set after each test).
         openPublicPhrase()
 
         val retry = el("first-sync-retry")

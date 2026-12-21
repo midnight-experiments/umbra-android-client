@@ -8,6 +8,7 @@
 package umbra.app
 
 import umbra.wallet.amountUnits
+import umbra.wallet.nightTokenType
 import java.math.BigDecimal
 import java.math.RoundingMode
 
@@ -21,8 +22,19 @@ val knownTokens: Map<String, Token> = mapOf(
     "ccfdc19774aea0e419bc53a6e65e0d13792e858dde64c7383ca4586aebb96975" to Token("pssUSD", 6),
 )
 
-/** A token's symbol and decimals. */
+/** A shielded token's symbol and decimals. */
 fun tokenOf(type: String): Token = knownTokens[type] ?: Token("${type.take(8)}…", 0)
+
+/**
+ * The unshielded tokens the screens name: Night, the ledger's native token, whose type is 32 zero bytes. A shielded and
+ * an unshielded type can have the same 64 digits and be two tokens, so each kind has its own list.
+ */
+val knownUnshieldedTokens: Map<String, Token> = mapOf(
+    nightTokenType to Token("NIGHT", 6),
+)
+
+/** An unshielded token's symbol and decimals. */
+fun unshieldedTokenOf(type: String): Token = knownUnshieldedTokens[type] ?: Token("${type.take(8)}…", 0)
 
 /** Digits with a comma every three, from the right: `1234567` → `1,234,567`. */
 fun grouped(digits: String): String {

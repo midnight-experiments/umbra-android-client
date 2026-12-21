@@ -1,8 +1,10 @@
-// The app's one activity: the screens (`RootView`), in Jetpack Compose, over the three models the application owns
+// The app's one activity: the screens (`RootView`), in Jetpack Compose, over the four models the application owns
 // (`UmbraWalletApp`), which a rotation keeps. It gives the screens the window's secure flag (set while a new wallet's
 // words show or Restore's field holds words: no screenshot, recording or recent apps' thumbnail of them), and turns the
 // recent apps' screenshot off on Android 13 and later; the privacy cover (`RootView`) hides the screens whenever the
-// activity is not resumed.
+// activity is not resumed. It handles a turn, a new screen size or layout, a keyboard and night mode itself (the
+// manifest's `configChanges`), so none of them makes it again, with the dApp modal's WebView and its session (spec
+// 00104, Part 4).
 //
 // Android's counterpart of the iOS app's `WindowGroup` in App/UmbraWalletApp/UmbraWalletApp.swift.
 
@@ -34,6 +36,7 @@ class MainActivity : ComponentActivity() {
                 LocalModel provides app.model,
                 LocalProver provides app.prover,
                 LocalTransfer provides app.transfer,
+                LocalConnector provides app.connector,
                 LocalSecureWindow provides secure,
             ) {
                 RootView()

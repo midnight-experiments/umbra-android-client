@@ -140,7 +140,15 @@ fun SyncStatusView(
     }
 }
 
-private fun height(state: WalletState): Long? = DebugStatus.height ?: state.view.following?.shieldedHeight ?: state.view.shieldedHeight
+private fun height(state: WalletState): Long? {
+    DebugStatus.height?.let { return it }
+    // The shielded files' height; on a server that does not serve them, the Dust's, else the unshielded outputs'. A
+    // module the server does not serve gives none, whatever an earlier sync left of it.
+    val v = state.view
+    val shielded = if (v.served.shielded == false) null else v.following?.shieldedHeight ?: v.shieldedHeight
+    val dust = if (v.served.dust == false) null else v.following?.dustHeight ?: v.dust?.height
+    return shielded ?: dust ?: v.unshielded?.height
+}
 
 private fun dotKind(model: AppModel): Kind {
     DebugStatus.kind?.let { return it }

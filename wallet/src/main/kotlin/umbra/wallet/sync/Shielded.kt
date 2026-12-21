@@ -409,6 +409,28 @@ internal fun addDecimal(a: String, b: String): String {
     return out.reverse().toString()
 }
 
+/**
+ * `a` (decimal digits) times `b`, in decimal digits: "0" for text that is not digits. Digits are ASCII's alone (Swift's
+ * `wholeNumberValue` also reads other scripts' digits; the callers give `ULong.toString()`).
+ */
+fun multiplyDecimal(a: String, b: ULong): String {
+    if (a.isEmpty() || !a.all { it in '0'..'9' }) return "0"
+    val x = a.reversed().map { it - '0' }
+    val y = b.toString().reversed().map { it - '0' }
+    val out = IntArray(x.size + y.size + 1)
+    for ((i, dx) in x.withIndex()) {
+        for ((j, dy) in y.withIndex()) out[i + j] += dx * dy
+    }
+    var carry = 0
+    for (k in out.indices) {
+        val v = out[k] + carry
+        out[k] = v % 10
+        carry = v / 10
+    }
+    val text = out.reversed().joinToString("").dropWhile { it == '0' }
+    return text.ifEmpty { "0" }
+}
+
 /** What a module's part of an update did. */
 data class ModuleUpdate<Summary>(
     /** What it did at the manifest of T: null when it made no private read. */

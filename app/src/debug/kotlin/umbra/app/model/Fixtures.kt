@@ -1,9 +1,11 @@
 // The UI tests' launch arguments and fixture wallets, in debug builds: the intent extras that stand for the iOS app's
 // launch arguments (`LaunchArguments`), the fixture wallet (`-UmbraUITestFixture`) and the transfer fixture
-// (`-UmbraUITestTransferFixture`), and the clean start (`-UmbraUITestReset`). A release build has its own `Fixtures`
+// (`-UmbraUITestTransferFixture`), the clean start (`-UmbraUITestReset`) and a dApp address added at launch
+// (`-UmbraUITestDapp <address>`, spec 00104, Part 4). A release build has its own `Fixtures`
 // (`src/release/`), which reads no argument and opens no fixture: none of this code is in it.
 //
-// Android's counterpart of the iOS app's `#if DEBUG` parts of `AppModel.swift` and `WalletModel.swift`.
+// Android's counterpart of the iOS app's `#if DEBUG` parts of `AppModel.swift`, `WalletModel.swift` and
+// `ConnectorModel.swift`.
 
 package umbra.app
 
@@ -12,6 +14,7 @@ import android.os.Build
 import android.os.Bundle
 import umbra.wallet.Storage
 import umbra.wallet.WalletOptions
+import umbra.wallet.dappAddressProblem
 
 object Fixtures {
     /**
@@ -69,6 +72,17 @@ object Fixtures {
         runCatching { KeyStore.delete(context) }
         AppConfig.removeSaved()
         runCatching { AppFolders.walletsFolder.deleteRecursively() }
+    }
+
+    /**
+     * The dApp addresses Config lists, from `kept` (the list the app keeps): none after `-UmbraUITestReset`, and with
+     * `-UmbraUITestDapp <address>` that address added when it can be added and is not listed yet.
+     */
+    fun dapps(kept: List<String>): List<String> {
+        var list = if (LaunchArguments.contains("-UmbraUITestReset")) emptyList() else kept
+        val address = LaunchArguments.value("-UmbraUITestDapp")
+        if (address != null && dappAddressProblem(address) == null && address !in list) list = list + address
+        return list
     }
 
     /** The prover's part of `-UmbraUITestReset`: its material, its thread setting and its last proof. */

@@ -105,6 +105,9 @@ abstract class WalletUITest {
         const val publicPhraseAddress =
             "mn_shield-addr_preprod1jsy2ala7ahrtndz7r0xxy8g6yulmvlmhmclkt0amrq2dsnutv5j08tnsd0egept2gpmfpdrgpqd87ksj8efr2qdknapet27d0cvsx2cmgn54w"
 
+        /** Its unshielded address on Preprod, as the package's tests have it. */
+        const val publicPhraseUnshieldedAddress = "mn_addr_preprod19kxg8sxrsty37elmm6yd68tuy7prryjst2r48eapf2fdtd8z4gpq88xj6h"
+
         /** The same with its last word changed: every word is in the list, and the checksum fails. */
         val badChecksum = List(24) { "abandon" }.joinToString(" ")
 
@@ -233,7 +236,7 @@ abstract class WalletUITest {
         val base = System.getenv("STAND_IN") ?: ""
         if (base.isEmpty()) return ""
         when (route) {
-            "hold", "fail", "malform" -> standInChanges.add("answers")
+            "hold", "fail", "malform", "absent" -> standInChanges.add("answers")
             "clear" -> standInChanges.remove("answers")
             "socket" -> if (body.contains("false")) standInChanges.add("socket") else standInChanges.remove("socket")
             "made-up" -> if (body.contains("false")) standInChanges.add("made-up") else standInChanges.remove("made-up")
@@ -258,7 +261,19 @@ abstract class WalletUITest {
         return Regex("[0-9]+").find(text)?.value?.toIntOrNull() ?: -1
     }
 
-    /** The stand-in as the test found it: the holds, failures and malformed answers it set cleared, its socket open and its made-up frames on. */
+    /**
+     * How many text frames the stand-in received so far on the topics' sockets whose text is exactly `text` (the iOS
+     * tests' `frames(_:)`); -1 when it does not say.
+     */
+    fun frames(text: String): Int {
+        val answer = control("count?frame=${URLEncoder.encode(text, "UTF-8")}", method = "GET")
+        return Regex("[0-9]+").find(answer)?.value?.toIntOrNull() ?: -1
+    }
+
+    /**
+     * The stand-in as the test found it: the holds, failures, malformed answers and absences it set cleared, its socket
+     * open and its made-up frames on.
+     */
     private fun restoreStandIn() {
         if ("answers" in standInChanges) control("clear")
         if ("socket" in standInChanges) control("socket", body = """{"open":true}""")
@@ -724,9 +739,10 @@ class UmbraWalletAppUITests : WalletUITest() {
      * Each Test against a good address and a wrong one: the UmbraDB server (the stand-in in front of this Mac's Preprod
      * server, typed) and the node (`NODE`), and a port where nothing listens (`CLOSED_PORT`). No proof server is asked
      * anything: Config's prover is in this app, its default, which shows no proof server's field (`ProofServerUITests`
-     * tests that one). The iOS test types this Mac's server itself, and takes its topics' socket for a server
-     * that answers but is not a node; here both are the stand-in's, which relays them to this Mac's server: the tests
-     * reach that server only through the stand-in.
+     * tests that one). The iOS test types this Mac's server itself, then the stand-in, and takes the server's topics'
+     * socket for a server that answers but is not a node; here all are the stand-in's, which relays them to this Mac's
+     * server: the tests reach that server only through the stand-in. The stand-in counts what the server's Test sends,
+     * and answers for a server without `mod-unshielded` (`absent`).
      */
     @Test
     fun testAddressTests() {
@@ -737,9 +753,26 @@ class UmbraWalletAppUITests : WalletUITest() {
         tab("Config")
         assertTrue(el("address-server").waitForExistence(10.0))
 
+        // The Test through the stand-in, which counts what it is sent: the four routes and the subscription, each once, under
+        // the areas' names, and nothing else (no wallet is open). The unshielded outputs' route is asked with no address.
+        val routes = listOf("^/chain/parameters$", "^/shielded/manifest$", "^/dust/manifest$", "^/unshielded/outputs$")
+        val subscribe = """{"type":"subscribe","topics":["shielded.generations"]}"""
+        val before = routes.map { received(match = it) } + listOf(frames(subscribe), received("/"))
         val server = testAddress("server", standIn)
         assertTrue(server, server.startsWith("Works"))
-        assertTrue(server, server.contains("genesis as expected; mod-shielded answers; mod-dust answers; the topics' WebSocket subscribes"))
+        assertTrue(
+            server,
+            server.contains("genesis as expected; mod-shielded answers; mod-dust answers; mod-unshielded answers; the topics' WebSocket subscribes"),
+        )
+        val after = routes.map { received(match = it) } + listOf(frames(subscribe), received("/"))
+        assertEquals("the Test's requests and its subscription, as the stand-in received them", listOf(1, 1, 1, 1, 1, 4), after.zip(before).map { (a, b) -> a - b })
+        // A server with no `mod-unshielded` (the stand-in answers its routes `404`, as a server without the module): the
+        // Test names it as absent and still passes on the two sync modules.
+        control("absent", body = """{"prefix":"/unshielded/"}""")
+        val without = testAddress("server", null)
+        control("clear")
+        assertTrue(without, without.startsWith("Works"))
+        assertTrue(without, without.contains("mod-shielded answers; mod-dust answers; no mod-unshielded; the topics' WebSocket subscribes"))
         val wrongServer = testAddress("server", "http://127.0.0.1:$closed")
         assertTrue(wrongServer, wrongServer.startsWith("Failed: unreachable"))
 

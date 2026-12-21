@@ -1,5 +1,5 @@
 // Reading a Midnight address (`Bech32m.kt`): bech32m's checksum, case, alphabet and padding rules, and the Send form's
-// check of a shielded address of the wallet's network.
+// checks of a shielded and of an unshielded address of the wallet's network.
 
 package umbra.app
 
@@ -86,6 +86,37 @@ class Bech32mTest {
         assertEquals("The address does not hold a shielded address's two keys.", shieldedAddressProblem(oneKey, network = "preprod"))
         assertEquals("The address is not a Midnight address.", shieldedAddressProblem("not an address", network = "preprod"))
         assertEquals("mn_shield-addr_undeployed", shieldedAddressPrefix("undeployed"))
+    }
+
+    @Test
+    fun checksAnUnshieldedAddressOfTheNetwork() {
+        val preprod = Bech32mText.encode("mn_addr_preprod", ByteArray(32) { 1 })
+        assertNull(unshieldedAddressProblem(preprod, network = "preprod"))
+        assertEquals(
+            "The address is not an unshielded address of Preview (it starts with mn_addr_preprod).",
+            unshieldedAddressProblem(preprod, network = "preview"),
+        )
+        val mainnet = Bech32mText.encode("mn_addr", ByteArray(32) { 2 })
+        assertNull(unshieldedAddressProblem(mainnet, network = "mainnet"))
+        assertEquals(
+            "The address is not an unshielded address of Preprod (it starts with mn_addr).",
+            unshieldedAddressProblem(mainnet, network = "preprod"),
+        )
+        val shielded = Bech32mText.encode("mn_shield-addr_preprod", ByteArray(64) { 3 })
+        assertEquals(
+            "The address is not an unshielded address of Preprod (it starts with mn_shield-addr_preprod).",
+            unshieldedAddressProblem(shielded, network = "preprod"),
+        )
+        val long = Bech32mText.encode("mn_addr_preprod", ByteArray(64) { 4 })
+        assertEquals("The address does not hold an unshielded address's 32 bytes.", unshieldedAddressProblem(long, network = "preprod"))
+        assertEquals("The address is not a Midnight address.", unshieldedAddressProblem("not an address", network = "preprod"))
+        assertEquals("mn_addr_undeployed", unshieldedAddressPrefix("undeployed"))
+        assertEquals("mn_addr", unshieldedAddressPrefix("mainnet"))
+        // The screen tests' recipients: the public test phrase's unshielded address on the transfer fixture's network and
+        // on Preprod, the same 32 bytes.
+        assertNull(unshieldedAddressProblem(fixtureUnshieldedRecipient, network = "local-test"))
+        assertNull(unshieldedAddressProblem(preprodUnshieldedRecipient, network = "preprod"))
+        assertArrayEquals(some(Bech32m.decode(fixtureUnshieldedRecipient)).bytes, some(Bech32m.decode(preprodUnshieldedRecipient)).bytes)
     }
 }
 

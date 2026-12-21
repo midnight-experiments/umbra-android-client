@@ -1,9 +1,10 @@
 // UmbraDB PIR Wallet for Android: the web wallet's screens over the Kotlin wallet (`umbra.wallet`), which syncs shielded
 // tokens and Dust from an UmbraDB server by private information retrieval, and sends them with proofs made on the device.
 // The app's model owns the wallet; the Keystore keeps its secret; what a sync reads is kept in the app's no-backup
-// files. The prover's model holds the one prover; the transfer's model runs the Send sheet's steps over both.
+// files. The prover's model holds the one prover; the transfer's model runs the Send sheet's steps over both; the
+// connector's model keeps the dApp addresses and the dApp open in its modal (spec 00104, Part 4).
 //
-// The application owns the three models, as the iOS app's `@StateObject`s live as long as the app: made at their first
+// The application owns the four models, as the iOS app's `@StateObject`s live as long as the app: made at their first
 // use (the first activity's), kept through rotations and through activities finished and made again. The settings and
 // the folders are set before. In debug builds the UI tests' launch arguments are the first activity's intent extras
 // (`Fixtures.arguments`), taken before the models are made: they read them.
@@ -21,19 +22,22 @@ class UmbraWalletApp : Application() {
         val model = AppModel(app)
         val prover = ProverModel(app)
         val transfer = TransferModel()
+        val connector = ConnectorModel()
 
         init {
             transfer.attach(app = model, prover = prover)
+            connector.attach(app = model, prover = prover, transfer = transfer)
             AppLifecycle.start(app, model)
         }
     }
 
     private val models by lazy { Models(this) }
 
-    /** The app's model, the prover's and the transfer's; made at the first use, on the main thread. */
+    /** The app's model, the prover's, the transfer's and the connector's; made at the first use, on the main thread. */
     val model: AppModel get() = models.model
     val prover: ProverModel get() = models.prover
     val transfer: TransferModel get() = models.transfer
+    val connector: ConnectorModel get() = models.connector
 
     /** Whether the launch arguments were taken from the first activity's intent. */
     private var argumentsTaken = false

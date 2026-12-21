@@ -4,7 +4,9 @@
 // The Dust part is null for a wallet with no Dust half; `following` is null while the wallet does not follow new heights,
 // and `socket` until a socket was opened (kept, as stopped, after a stop); `send.prepared` is null (a transfer under way
 // is the app's, not the view's) and `send.sent` holds the transfers sent (`SentTransfer`). Each type has a public
-// constructor, so the app's fixture wallet (its UI tests) can make a view without a sync.
+// constructor, so the app's fixture wallet (its UI tests) can make a view without a sync. `served` says which of the two
+// sync modules the server serves; `unshielded` is null for a wallet that does not read unshielded tokens (no unshielded
+// key, or `WalletOptions.unshielded` off).
 // Ported from the iOS wallet's Sources/UmbraWallet/WalletView.swift.
 
 package umbra.wallet
@@ -88,9 +90,71 @@ data class DustView(
     val chains: List<ChainView>,
     /** Specks, decimal: the chains' values at `at`. */
     val balance: String,
+    /**
+     * Specks, decimal: what the chains whose NIGHT is unspent can hold at most (NIGHT × the Dust ratio), as the web
+     * wallet's view gives it to a dApp's `getDustBalance`.
+     */
+    val cap: String = "0",
     /** The time the chains are valued at, as `toISOString` writes it. */
     val at: String,
     val pending: Long,
+)
+
+/** One unshielded output as the screens show it. */
+data class UnshieldedOutputView(
+    val intentHash: String,
+    val outputNo: Long,
+    val type: String,
+    /** In the token's smallest unit, decimal. */
+    val value: String,
+    /** The block that created it and the transaction's index in it. */
+    val height: Long,
+    val txIndex: Long,
+    /** The creating block's time; null for a row a topic's frame brought and no route's answer has given yet. */
+    val blockTime: String?,
+    val spent: Boolean,
+    val spentHeight: Long?,
+    val spentTransaction: Long?,
+    /** The hash of a transfer this wallet sent that spends it, until a row shows it spent. */
+    val sentIn: String?,
+)
+
+/** The last read of the unshielded routes that passed, and when it ended. */
+data class UnshieldedReadView(val read: UnshieldedRead, val at: String)
+
+/** The subscription to `unshielded.changes` on the socket: not taken, taken, or refused by the server. */
+enum class UnshieldedTopicState(val rawValue: String) {
+    none("none"),
+    subscribed("subscribed"),
+    refused("refused"),
+}
+
+/** One token type of the unshielded outputs as the screens show it (Swift's tuple of `UnshieldedView.balances`). */
+data class UnshieldedBalance(
+    val type: String,
+    /** The sum of the unspent rows. */
+    val value: String,
+    /** The sum of those no transfer sent by this wallet spends. */
+    val spendable: String,
+)
+
+/** The unshielded outputs as the screens show them. */
+data class UnshieldedView(
+    /** The wallet's unshielded address, Bech32m text of its network: what the reads name. */
+    val address: String,
+    /** Whether the server serves `mod-unshielded`: null until a read was answered or refused. */
+    val served: Boolean?,
+    /** Why the last read failed; null when it passed. */
+    val problem: String?,
+    /** The height the rows are synced to; null before the first read. */
+    val height: Long?,
+    val outputs: List<UnshieldedOutputView>,
+    /** Per token type: the sum of the unspent rows, and of those no transfer sent by this wallet spends. */
+    val balances: List<UnshieldedBalance>,
+    val topic: UnshieldedTopicState = UnshieldedTopicState.none,
+    /** Whether the rows are at a height the topic's next frame follows: then nothing is read. */
+    val inStep: Boolean = false,
+    val lastRead: UnshieldedReadView? = null,
 )
 
 /** The wallet as the screens show it. */
@@ -127,6 +191,10 @@ data class WalletView(
     val readIn: Long? = null,
     /** The transfers sent, oldest first. */
     val sent: List<SentTransfer> = emptyList(),
+    /** Whether the server serves `mod-shielded` and `mod-dust`: null until asked, false when it answered `404`. */
+    val served: Served = Served(),
+    /** The unshielded outputs; null for a wallet that does not read them. */
+    val unshielded: UnshieldedView? = null,
 )
 
 private fun n(value: Long): JSONValue = JSONValue.Number(JSONNumber(value))
@@ -144,6 +212,8 @@ private fun orNull(value: String?): JSONValue = if (value != null) JSONValue.Str
 private fun orNull(value: Long?): JSONValue = if (value != null) n(value) else JSONValue.Null
 
 private fun obj(vararg pairs: Pair<String, JSONValue>): JSONValue = JSONValue.Object(pairs.toList())
+
+private fun boolOrNull(value: Boolean?): JSONValue = if (value != null) JSONValue.Bool(value) else JSONValue.Null
 
 private fun arr(values: List<JSONValue>): JSONValue = JSONValue.Array(values)
 
@@ -190,13 +260,66 @@ val TableView.json: JSONValue
         "requestBytes" to n(requestBytes), "answerBytes" to n(answerBytes),
     )
 
+val UnshieldedRead.json: JSONValue
+    get() = obj("kind" to s(kind), "pages" to n(pages), "rows" to n(rows), "changed" to n(changed), "height" to n(height))
+
+val UnshieldedSummary.json: JSONValue
+    get() {
+        val m = arrayListOf("served" to boolOrNull(served))
+        val read = read
+        if (read != null) m.add("read" to read.json)
+        val error = error
+        if (error != null) m.add("error" to s(error))
+        return JSONValue.Object(m.toList())
+    }
+
+val UnshieldedOutputView.json: JSONValue
+    get() {
+        val m = arrayListOf(
+            "intentHash" to s(intentHash), "outputNo" to n(outputNo), "type" to s(type), "value" to s(value),
+            "height" to n(height), "txIndex" to n(txIndex), "blockTime" to orNull(blockTime), "spent" to b(spent),
+        )
+        val spentHeight = spentHeight
+        val spentTransaction = spentTransaction
+        if (spentHeight != null && spentTransaction != null) {
+            m.add("spentHeight" to n(spentHeight))
+            m.add("spentTransaction" to n(spentTransaction))
+        }
+        val sentIn = sentIn
+        if (sentIn != null) m.add("sentIn" to s(sentIn))
+        return JSONValue.Object(m.toList())
+    }
+
+/**
+ * As the web wallet's `WalletView.unshielded`, but for `address`: the web wallet writes the owner's 32 bytes in hex,
+ * this the Bech32m text the server takes.
+ */
+val UnshieldedView.json: JSONValue
+    get() {
+        var last: JSONValue = JSONValue.Null
+        val lastRead = lastRead
+        val members = lastRead?.read?.json?.members
+        if (lastRead != null && members != null) last = JSONValue.Object(members + ("at" to s(lastRead.at)))
+        val sums = balances.map { obj("type" to s(it.type), "value" to s(it.value), "spendable" to s(it.spendable)) }
+        val m = arrayListOf("address" to s(address), "served" to boolOrNull(served), "problem" to orNull(problem), "height" to orNull(height))
+        m.add("outputs" to arr(outputs.map { it.json }))
+        m.add("balances" to arr(sums))
+        m.add("topic" to s(topic.rawValue))
+        m.add("inStep" to b(inStep))
+        m.add("lastRead" to last)
+        return JSONValue.Object(m.toList())
+    }
+
 val WalletView.json: JSONValue
     get() {
         val readInValue = readIn?.let { n(it) } ?: JSONValue.Null
+        val servedValue = obj("shielded" to boolOrNull(served.shielded), "dust" to boolOrNull(served.dust))
+        val unshieldedValue = unshielded?.json ?: JSONValue.Null
         return obj(
             "walletId" to s(walletId), "server" to s(server), "network" to s(network),
             "addresses" to obj("shielded" to s(addresses.shielded), "unshielded" to orNull(addresses.unshielded), "dust" to orNull(addresses.dust)),
             "genesis" to orNull(genesis),
+            "served" to servedValue,
             "shielded" to obj(
                 "height" to orNull(shieldedHeight), "blockTime" to orNull(shieldedBlockTime), "entries" to n(entries),
                 "coins" to arr(coins.map { it.json }),
@@ -204,6 +327,7 @@ val WalletView.json: JSONValue
                 "pending" to n(pending),
             ),
             "dust" to (dust?.json ?: JSONValue.Null),
+            "unshielded" to unshieldedValue,
             "parameters" to (parameters ?: JSONValue.Null),
             "send" to obj(
                 "prover" to orNull(prover), "node" to orNull(node), "prepared" to JSONValue.Null, "sent" to arr(sent.map { it.json }),
@@ -238,7 +362,9 @@ val SocketView.json: JSONValue
     get() = obj(
         "url" to s(url), "state" to s(state.rawValue), "since" to s(since), "topics" to arr(topics.map { s(it) }), "frames" to n(frames),
         "bytes" to n(bytes), "gaps" to n(gaps), "shieldedHeight" to orNull(shieldedHeight), "dustHeight" to orNull(dustHeight),
-        "inStep" to b(inStep), "tailReads" to n(tailReads), "steps" to n(steps), "log" to arr(log.map { it.json }), "lastFrame" to s(lastFrame),
+        "inStep" to b(inStep), "tailReads" to n(tailReads), "steps" to n(steps),
+        "unshieldedTopic" to s(unshieldedTopic.rawValue), "unshieldedHeight" to orNull(unshieldedHeight),
+        "log" to arr(log.map { it.json }), "lastFrame" to s(lastFrame),
     )
 
 val PhaseCost.json: JSONValue
@@ -288,6 +414,8 @@ val SyncReport.json: JSONValue
         if (shielded != null) m.add("shielded" to shielded.json)
         val dust = dust
         if (dust != null) m.add("dust" to dust.json)
+        val unshielded = unshielded
+        if (unshielded != null) m.add("unshielded" to unshielded.json)
         m.add("log" to arr(log.map { s(it) }))
         val error = error
         if (error != null) m.add("error" to s(error))

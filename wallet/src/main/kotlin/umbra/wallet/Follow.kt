@@ -39,6 +39,23 @@
 // whole and counted as a gap, nothing of it applied; the web wallet would throw part way through such a frame. A spend
 // matched from a message also clears the coin's "not spent after all" mark and its clean reads, as the sync's own
 // spends phase does (the web wallet's message adds the entry alone).
+//
+// A wallet that reads unshielded tokens (`Wallet.unshielded`) also subscribes to `unshielded.changes`, in a message of
+// its own, with its address as the topic's filter: a server without the module or without topic filters refuses that
+// message and leaves the first subscription as it is. An acknowledgement names every topic the connection holds, so the
+// two are told apart by the topics named. Once the unshielded topic is acknowledged the wallet reads `changes` since
+// the height its rows are synced to (every output, for a wallet that holds none), then applies each frame of the next
+// height with no request, placed by the frame's own height and hash: every subscriber gets a frame a committed height,
+// so one with no message of the wallet's address is a height with no change. A missed height, an incomplete message, a
+// spend of an output not held, or a refused topic is read through `changes`: at once for a missed height, about every
+// `tailReadSeconds` while the topic is refused and the routes are served, or a read failed. While the socket is down the
+// updates made then read `changes` too. A server that serves neither sync module is followed for the unshielded topic
+// alone; a module the server does not serve (`Wallet.served`) is not subscribed to and does not hold the files out of
+// step.
+//
+// Where the web wallet reads the unshielded routes on a line of its own, here that read is the follower's work as an
+// update is: asked of the owner (`due`), run in its line of requests (`work`). Frames that arrive from the moment a
+// read is asked for at once until a read ends wait for it, as do those that arrive during the wallet's other work.
 // Ported from the iOS wallet's `Sources/UmbraWallet/Follow.swift`.
 
 package umbra.wallet
@@ -90,13 +107,19 @@ enum class SocketOutcome(val rawValue: String) {
     outOfStep("out of step"),
     waitingForTheWallet("waiting for the wallet"),
     notATopicOfThisWallet("not a topic of this wallet"),
+
+    /** A message of `unshielded.changes` that says its rows are not in it: the routes are read. */
+    incomplete("incomplete, read by the route"),
 }
 
 /** One message of a frame: its topic, its height, the bytes of each of its entries, and what became of it. */
 data class SocketMessageView(
     val topic: String,
     val height: Long,
-    /** Per name, in the order the message gives them, the bytes it brought (Swift's `(name:, bytes:)` tuples). */
+    /**
+     * Per name, in the order the message gives them, the bytes it brought (Swift's `(name:, bytes:)` tuples); for a
+     * message of `unshielded.changes`, `created` and `spent`, each with its number of rows.
+     */
     val entries: List<Pair<String, Long>>,
     val outcome: SocketOutcome,
 )
@@ -148,6 +171,9 @@ data class SocketView(
     val log: List<SocketFrameView>,
     /** The last frame as received, cut after 2,000 characters. */
     val lastFrame: String,
+    /** The subscription to `unshielded.changes` on this socket, and the height the unshielded rows are synced to. */
+    val unshieldedTopic: UnshieldedTopicState = UnshieldedTopicState.none,
+    val unshieldedHeight: Long? = null,
 )
 
 /** The following as the status shows it (the web wallet's `WalletView.following`). */
@@ -192,12 +218,46 @@ internal class TopicMessage(
     val spendChunks: List<SpendChunk>,
 )
 
-/** A frame as read: unreadable, or its type and messages. */
+/** What an `error` frame refused (Swift's tuple of `FrameRead.error`). */
+internal data class FrameError(val code: String, val message: String)
+
+/** A frame as read whole, before anything of it is applied. */
+internal data class FrameRead(
+    val type: String,
+    /** The messages of the `generations` topics. */
+    val messages: List<TopicMessage> = emptyList(),
+    /** The frame's own height: a `height` frame's, and the height a `subscribed` frame acknowledges at. */
+    val height: Long? = null,
+    /** A `height` frame's block hash, hex. */
+    val hash: String? = null,
+    /** Whether a `height` frame gave its messages as a list (empty for a height with none of the topics held). */
+    val listed: Boolean = false,
+    /** The topics a `subscribed` frame says the connection holds. */
+    val topics: List<String>? = null,
+    /** What an `error` frame refused. */
+    val error: FrameError? = null,
+    /** The messages of `unshielded.changes`: one an address the block touched. */
+    val unshielded: List<UnshieldedChanges> = emptyList(),
+)
+
+/** A frame as read: unreadable, or what it holds. */
 internal sealed class ReadFrame {
     data object unreadable : ReadFrame()
 
-    class frame(val type: String, val messages: List<TopicMessage>) : ReadFrame()
+    class frame(val frame: FrameRead) : ReadFrame()
 }
+
+/**
+ * A frame's height for the unshielded rows: its message of this wallet's address when it has one, and its line in the
+ * log.
+ */
+private class UnshieldedHeight(
+    val height: Long,
+    val hash: String?,
+    val message: UnshieldedChanges?,
+    val serial: Long,
+    val index: Int?,
+)
 
 /** How many frames the socket's log keeps. */
 const val socketLogFrames: Int = 50
@@ -230,23 +290,45 @@ class Follow internal constructor(internal val wallet: Wallet) {
         const val saveAfterSeconds: Double = 30.0
 
         /**
-         * Reads a frame: its JSON, its type, and for a `height` frame each message by the topic's schema, the entries of
-         * the wallet's own topics checked to be whole entries of their files (and the spend chunks decoded).
+         * Reads a frame whole, before anything of it is applied: its JSON, its type, its own height and hash, the topics
+         * a `subscribed` frame names, what an `error` frame refused, and for a `height` frame each message by its topic's
+         * schema: the entries of the wallet's own `generations` topics checked to be whole entries of their files (and
+         * the spend chunks decoded), a message of `unshielded.changes` to be `{ address, spent, created }`. One message
+         * that is not of its topic's shape makes the frame unreadable.
          */
         @Suppress("UNUSED_PARAMETER")
         internal fun read(raw: String, wallet: Wallet): ReadFrame {
             val json = runCatching { JSON.value(raw) }.getOrNull() ?: return ReadFrame.unreadable
+            if (json.members == null) return ReadFrame.unreadable
             val type = json["type"]?.string ?: "untyped"
-            if (type != "height") return ReadFrame.frame(type = type, messages = emptyList())
+            var topics: List<String>? = null
+            val named = json["topics"]?.array
+            if (type == "subscribed" && named != null) {
+                val names = named.mapNotNull { it.string }
+                if (names.size == named.size) topics = names
+            }
+            var error: FrameError? = null
+            val refused = json["error"]
+            if (type == "error" && refused != null && refused.members != null) {
+                error = FrameError(code = refused["code"]?.string ?: "unknown", message = refused["message"]?.string ?: "")
+            }
+            val frame = FrameRead(type = type, height = unshieldedInteger(json["height"]), hash = unshieldedHex32(json["hash"]), topics = topics, error = error)
+            if (type != "height") return ReadFrame.frame(frame)
             val given = json["messages"]
-            if (given == null || given.isNull) return ReadFrame.frame(type = type, messages = emptyList())
+            if (given == null || given.isNull) return ReadFrame.frame(frame)
             val list = given.array ?: return ReadFrame.unreadable
             val messages = ArrayList<TopicMessage>()
+            val unshielded = ArrayList<UnshieldedChanges>()
             for (item in list) {
                 val topic = item["topic"]?.string
                 val value = item["value"]
-                val message = if (topic != null && value != null) runCatching { GenerationsMessage.decode(value) }.getOrNull() else null
-                if (topic == null || message == null) return ReadFrame.unreadable
+                if (topic == null || value == null) return ReadFrame.unreadable
+                if (topic == unshieldedTopic) {
+                    // Its value names no height: the frame's own is the block's.
+                    unshielded.add(readUnshieldedChanges(value) ?: return ReadFrame.unreadable)
+                    continue
+                }
+                val message = runCatching { GenerationsMessage.decode(value) }.getOrNull() ?: return ReadFrame.unreadable
                 var chunks: List<SpendChunk> = emptyList()
                 fun whole(name: String, size: Int): Boolean = (message.added(name)?.size ?: 0) % size == 0
                 if (topic == GenerationsMessage.topic(SyncModule.shielded)) {
@@ -261,7 +343,7 @@ class Follow internal constructor(internal val wallet: Wallet) {
                 }
                 messages.add(TopicMessage(topic = topic, value = message, spendChunks = chunks))
             }
-            return ReadFrame.frame(type = type, messages = messages.toList())
+            return ReadFrame.frame(frame.copy(messages = messages.toList(), listed = true, unshielded = unshielded.toList()))
         }
     }
 
@@ -314,6 +396,43 @@ class Follow internal constructor(internal val wallet: Wallet) {
     /** When the files the messages grew are to be saved, in seconds of `clock`; null while none waits. */
     private var saveAt: Double? = null
 
+    /** Whether the time of the next step or tail read came and the owner has not run it yet. */
+    private var filesDue = false
+
+    /** Whether this socket's subscription to the `generations` topics was acknowledged. */
+    private var filesAcked = false
+
+    /** Whether this socket sent the subscription to `unshielded.changes`, and what the server answered. */
+    private var unshieldedSent = false
+    var unshieldedSubscription: UnshieldedTopicState = UnshieldedTopicState.none
+        private set
+
+    /** A read of `changes` is due: the subscription was just taken, or a height was missed. */
+    private var unshieldedGap = true
+
+    /** Frames that arrived while the wallet worked, or while a read of the unshielded routes was asked for at once. */
+    private var unshieldedWaiting: List<UnshieldedHeight> = emptyList()
+
+    /** When the next read of the unshielded routes is due, in seconds of `clock`; null while none is. */
+    var unshieldedDueAt: Double? = null
+        private set
+
+    /** Whether a read of the unshielded routes was asked for at once and none ended since: the topic's frames wait. */
+    private var unshieldedAsked = false
+
+    /**
+     * Rises at each event a read under way may not cover: a socket opened or closed, a read asked for at once, a frame
+     * that could not be placed. A read that began before the last rise leaves what that event asked for standing.
+     */
+    private var unshieldedEpoch = 0L
+
+    /**
+     * When the wallet's current work began (a sync, the follower's work, another operation that suspends): the reads
+     * of the unshielded routes ended until then, and the epoch.
+     */
+    private var heldReads = 0L
+    private var heldEpoch = 0L
+
     /** The interval of the tail reads; `run` sets it. */
     internal var tailReadSeconds: Double = Follow.tailReadSeconds
 
@@ -331,15 +450,20 @@ class Follow internal constructor(internal val wallet: Wallet) {
             return if (server.startsWith("http")) "ws" + server.drop(4) else server
         }
 
-    /** Whether the files are at a known height that the topic's next message follows. */
+    /** Whether the files are at a known height that the topic's next message follows. A module not served has none. */
     val inStep: Boolean
-        get() = wallet.filesAt.shielded != null && (wallet.dust == null || wallet.filesAt.dust != null)
+        get() = (wallet.served.shielded == false || wallet.filesAt.shielded != null) &&
+            (wallet.dust == null || wallet.served.dust == false || wallet.filesAt.dust != null)
+
+    /** Whether the unshielded rows are at a height the topic's next frame follows. */
+    val unshieldedInStep: Boolean
+        get() = connected && unshieldedSubscription == UnshieldedTopicState.subscribed && !unshieldedGap && wallet.unshielded?.state?.height != null
 
     // The owner's syncs and the wallet's other work.
 
     /** Before a sync: the messages that arrive wait for its end. */
     fun syncStarted() {
-        holding = true
+        hold()
     }
 
     /**
@@ -351,6 +475,8 @@ class Follow internal constructor(internal val wallet: Wallet) {
     fun synced() {
         holding = false
         workAsked = false
+        filesDue = false
+        tookReads()
         drain()
         schedule(soon = true)
     }
@@ -360,14 +486,31 @@ class Follow internal constructor(internal val wallet: Wallet) {
      * measurement, the tail reads on a return): the messages that arrive wait for its end.
      */
     fun holdFrames() {
-        holding = true
+        hold()
     }
 
     /** After such an operation: the messages that waited are taken by the rule, at the heights held. */
     fun releaseFrames() {
         holding = false
+        tookReads()
         drain()
         schedule(soon = !inStep)
+    }
+
+    /**
+     * The wallet's work begins: the messages that arrive wait for its end. What the wallet reads of the follower during
+     * it is set now, on the owner's thread: whether the topic keeps the unshielded rows current.
+     */
+    private fun hold() {
+        holding = true
+        heldReads = wallet.unshieldedReads
+        heldEpoch = unshieldedEpoch
+        wallet.unshieldedFollowed = unshieldedInStep
+    }
+
+    /** The wallet's work ended: the reads of the unshielded routes it made, if any, are taken (`afterUnshielded`). */
+    private fun tookReads() {
+        if (wallet.unshieldedReads != heldReads) afterUnshielded(epoch = heldEpoch)
     }
 
     /**
@@ -377,12 +520,23 @@ class Follow internal constructor(internal val wallet: Wallet) {
      * (the server's, after a reconnect), which puts them in step; with the socket down, every file as of the server's
      * height. Each with the private read when it is due. Nothing when a sync ran since it was asked for (it schedules
      * the work again).
+     *
+     * And the read of the unshielded routes when it is due: an update makes it while the topic does not keep the rows
+     * current; with no update, the read alone.
+     *
+     * It runs in the caller's coroutine, as `run` does: what it changes of the follower is changed there, between the
+     * socket's events, and only the wallet's own work (`Wallet.update`, `Wallet.readUnshielded`) runs off it.
      */
     suspend fun work() {
         if (!workAsked || stopped) return
         workAsked = false
-        holding = true
-        if (connected && inStep) {
+        val files = filesDue
+        filesDue = false
+        val unshielded = unshieldedDueAt?.let { clock() >= it } ?: false
+        hold()
+        if (!files) {
+            // Asked for the unshielded rows alone.
+        } else if (connected && inStep) {
             if (wallet.privateReadDue()) {
                 val at = listOfNotNull(wallet.filesAt.shielded, wallet.filesAt.dust).maxOrNull()
                 wallet.update(readFiles = false, height = at)
@@ -397,7 +551,9 @@ class Follow internal constructor(internal val wallet: Wallet) {
             missedHeight = null
             wallet.update(readFiles = true, height = null)
         }
+        if (unshielded && wallet.unshieldedReads == heldReads && !stopped && currentCoroutineContext().isActive) wallet.readUnshielded()
         holding = false
+        tookReads()
         drain()
         schedule()
     }
@@ -416,15 +572,140 @@ class Follow internal constructor(internal val wallet: Wallet) {
             saveSoon()
             wallet.noteChainsToCheck()
         }
+        // The unshielded frames that waited: after the read asked for, when one was.
+        if (!unshieldedAsked) {
+            val heights = unshieldedWaiting
+            unshieldedWaiting = emptyList()
+            for (item in heights) applyUnshielded(item)
+        }
+        scheduleUnshielded()
     }
 
     private fun setOutcome(outcome: SocketOutcome, serial: Long, index: Int) {
         val i = log.indexOfFirst { it.first == serial }
-        if (i < 0) return
+        if (i < 0 || index >= log[i].second.messages.size) return
         val frame = log[i].second
         val messages = frame.messages.toMutableList()
         messages[index] = messages[index].copy(outcome = outcome)
         log[i] = Pair(serial, frame.copy(messages = messages.toList()))
+    }
+
+    // The unshielded rows.
+
+    /**
+     * After the reads of the unshielded routes that the wallet's work made (a sync's, an update's, the read of `work`),
+     * passed or not, on the owner's thread and before the frames that waited are taken (`drain`): one that passed put
+     * the rows at the server's height; one that failed is tried again in about `tailReadSeconds`. Work that began before
+     * an event its reads may not cover (`unshieldedEpoch`) leaves that event's read due.
+     */
+    private fun afterUnshielded(epoch: Long) {
+        val half = wallet.unshielded ?: return
+        if (stopped || epoch != unshieldedEpoch) return
+        unshieldedAsked = false
+        unshieldedDueAt = null
+        if (half.served == true && half.problem == null) {
+            unshieldedGap = false
+        } else if (half.served != false && half.problem != null) {
+            // A read that failed, a sync's included, is tried again whatever the frames keep current meanwhile: its
+            // reason shows until a read passes.
+            unshieldedGap = true
+        }
+        // A server found to serve the module after this socket opened without its subscription: it is sent now.
+        if (half.served == true && connected && !unshieldedSent) subscribeUnshielded()
+    }
+
+    /**
+     * A frame of the unshielded topic that the rows cannot follow (a missed height, a frame that cannot be read or
+     * placed): the routes are read, at once unless the last read failed (then at its interval, so a server that keeps
+     * failing is asked about every `tailReadSeconds`, not at every height); a read under way does not cover it.
+     * `counted`: the frame's gap is counted already (the files').
+     */
+    private fun missedUnshielded(counted: Boolean = false) {
+        val half = wallet.unshielded ?: return
+        if (!counted) gaps += 1
+        unshieldedGap = true
+        unshieldedEpoch += 1
+        scheduleUnshielded(soon = half.problem == null)
+    }
+
+    /** The subscription to `unshielded.changes`, with the wallet's address as its filter. */
+    private fun unshieldedSubscriptionText(address: String): String =
+        "{\"type\":\"subscribe\",\"topics\":{\"$unshieldedTopic\":{\"address\":[\"$address\"]}}}"
+
+    private fun subscribeUnshielded() {
+        val half = wallet.unshielded ?: return
+        val socket = socket ?: return
+        socket.send(unshieldedSubscriptionText(half.address))
+        unshieldedSent = true
+    }
+
+    /**
+     * The next read of the unshielded routes while the socket is up and the topic does not keep the rows current (a
+     * missed height, a read that failed, a refused topic): at once (`soon`) for a missed height, else in about
+     * `tailReadSeconds`. None while the server does not serve the module, and none while the socket is down: the updates
+     * made then read the routes too.
+     */
+    private fun scheduleUnshielded(soon: Boolean = false) {
+        val half = wallet.unshielded
+        val needed = !stopped && half != null && connected && unshieldedSubscription != UnshieldedTopicState.none && half.served != false &&
+            !unshieldedInStep
+        if (!needed) {
+            if (!unshieldedAsked) unshieldedDueAt = null
+            return
+        }
+        if (soon) {
+            askUnshielded()
+        } else if (unshieldedDueAt == null) {
+            unshieldedDueAt = clock() + tailReadSeconds
+        }
+    }
+
+    /** A read of the unshielded routes at once: the frames that arrive wait for its end. */
+    private fun askUnshielded() {
+        if (stopped || wallet.unshielded == null) return
+        unshieldedAsked = true
+        unshieldedDueAt = clock()
+        unshieldedEpoch += 1
+    }
+
+    /** A frame's height for the unshielded rows: applied now, or after the wallet's work or the read asked for. */
+    private fun unshieldedHeight(item: UnshieldedHeight) {
+        if (holding || unshieldedAsked) unshieldedWaiting = unshieldedWaiting + item else applyUnshielded(item)
+    }
+
+    private fun applyUnshielded(item: UnshieldedHeight) {
+        val half = wallet.unshielded ?: return
+        val (outcome, changed) = half.applyFrame(height = item.height, hash = item.hash, message = item.message)
+        val index = item.index
+        if (index != null) {
+            val shown = when (outcome) {
+                UnshieldedFrameOutcome.applied -> SocketOutcome.applied
+                UnshieldedFrameOutcome.alreadyHeld -> SocketOutcome.alreadyHeld
+                UnshieldedFrameOutcome.gap -> SocketOutcome.gap
+                UnshieldedFrameOutcome.incomplete -> SocketOutcome.incomplete
+                UnshieldedFrameOutcome.outOfStep -> SocketOutcome.outOfStep
+            }
+            setOutcome(shown, serial = item.serial, index = index)
+        }
+        when (outcome) {
+            UnshieldedFrameOutcome.applied -> {
+                // Rows that changed are saved now; a height with no change of this address is saved with the files.
+                if (changed > 0) {
+                    try {
+                        wallet.unshieldedChanged()
+                        // A transfer sent whose outputs now show spent frees its marks (the web wallet's `unshieldedChanged`).
+                        wallet.settleSent(scope = SettleScope.unshielded)
+                    } catch (error: Exception) {
+                        saveSoon()
+                    }
+                } else {
+                    saveSoon()
+                }
+            }
+            UnshieldedFrameOutcome.alreadyHeld -> {}
+            // A missed height, an incomplete message, or nothing read yet.
+            UnshieldedFrameOutcome.gap, UnshieldedFrameOutcome.incomplete, UnshieldedFrameOutcome.outOfStep -> missedUnshielded()
+        }
     }
 
     /**
@@ -459,6 +740,10 @@ class Follow internal constructor(internal val wallet: Wallet) {
         val at = dueAt
         if (!workAsked && at != null && now >= at) {
             dueAt = null
+            filesDue = true
+        }
+        val unshieldedAt = unshieldedDueAt
+        if (!workAsked && (filesDue || (unshieldedAt != null && now >= unshieldedAt))) {
             workAsked = true
             due()
             changed = true
@@ -477,7 +762,8 @@ class Follow internal constructor(internal val wallet: Wallet) {
         get() = SocketView(
             url = url, state = state, since = since, topics = topics, frames = frames, bytes = bytes, gaps = gaps,
             shieldedHeight = wallet.filesAt.shielded, dustHeight = wallet.filesAt.dust, inStep = inStep, tailReads = tailReads,
-            steps = steps, log = log.map { it.second }, lastFrame = lastFrame,
+            steps = steps, log = log.map { it.second }, lastFrame = lastFrame, unshieldedTopic = unshieldedSubscription,
+            unshieldedHeight = wallet.unshielded?.state?.height,
         )
 
     val status: FollowingStatus
@@ -510,15 +796,48 @@ class Follow internal constructor(internal val wallet: Wallet) {
 
     // The socket's events.
 
-    /** A socket is being opened: its address is recorded. */
+    /**
+     * A socket is being opened: its address is recorded. A new connection holds no subscription: what the last one
+     * acknowledged is not this one's.
+     */
     fun connecting() {
         url = address
+        filesAcked = false
+        unshieldedSent = false
+        unshieldedSubscription = UnshieldedTopicState.none
+        unshieldedGap = true
+        unshieldedWaiting = emptyList()
+        unshieldedAsked = false
+        unshieldedDueAt = null
+        unshieldedEpoch += 1
     }
 
-    /** The socket opened: the topics of this wallet, and the subscription to send. */
-    fun opened(): String {
-        topics = listOf(GenerationsMessage.topic(SyncModule.shielded)) + (if (wallet.dust == null) emptyList() else listOf(GenerationsMessage.topic(SyncModule.dust)))
-        return "{\"type\":\"subscribe\",\"topics\":[${topics.joinToString(",") { "\"$it\"" }}]}"
+    /**
+     * The socket opened: the topics of this wallet, and the subscriptions to send, in order. The `generations` topics
+     * of the modules the server serves (or may serve: not asked yet), in one message; with none, the open socket is the
+     * connection. Then, for a wallet that reads unshielded tokens, `unshielded.changes` in a message of its own, with
+     * the wallet's address as its filter: a server that refuses it keeps the first subscription. Not to a server whose
+     * routes answered that it does not serve the module: the address is not sent to it, and a later read that finds the
+     * module served sends the subscription then (`afterUnshielded`).
+     */
+    fun opened(): List<String> {
+        topics = (if (wallet.served.shielded == false) emptyList() else listOf(GenerationsMessage.topic(SyncModule.shielded))) +
+            (if (wallet.dust == null || wallet.served.dust == false) emptyList() else listOf(GenerationsMessage.topic(SyncModule.dust)))
+        val out = ArrayList<String>()
+        if (topics.isEmpty()) {
+            filesAcked = true
+            connected = true
+            setState(SocketState.connected)
+            schedule()
+        } else {
+            out.add("{\"type\":\"subscribe\",\"topics\":[${topics.joinToString(",") { "\"$it\"" }}]}")
+        }
+        val half = wallet.unshielded
+        if (half != null && half.served != false) {
+            out.add(unshieldedSubscriptionText(half.address))
+            unshieldedSent = true
+        }
+        return out.toList()
     }
 
     /**
@@ -536,23 +855,54 @@ class Follow internal constructor(internal val wallet: Wallet) {
             missedHeight = null
             record(SocketFrameView(at = now, type = "unreadable", bytes = raw.length.toLong(), height = null, messages = emptyList()), raw)
             schedule(soon = true)
+            if (unshieldedSubscription == UnshieldedTopicState.subscribed) missedUnshielded(counted = true)
             return false
         }
-        val type = read.type
+        val frame = read.frame
+        val type = frame.type
         if (type == "subscribed") {
-            connected = true
-            setState(SocketState.connected)
             record(SocketFrameView(at = now, type = type, bytes = raw.length.toLong(), height = null, messages = emptyList()), raw)
-            // The WebSocket connected again: a missed height, whatever the files held (nothing is replayed); the update
-            // asks the server its height. The first subscription of files in step: the next message applies, and nothing
-            // is sent.
-            if (subscriptions > 0) {
-                wallet.filesAt = FilesAt()
-                missedHeight = null
+            // The acknowledgement names every topic the connection holds: the first one is the `generations` topics', and
+            // one that names the unshielded topic is that subscription's. One that names no topic is taken as the first.
+            val named = frame.topics
+            val files = named == null || named.contains(GenerationsMessage.topic(SyncModule.shielded)) || named.contains(GenerationsMessage.topic(SyncModule.dust))
+            if (files && !filesAcked) {
+                filesAcked = true
+                connected = true
+                setState(SocketState.connected)
+                // The WebSocket connected again: a missed height, whatever the files held (nothing is replayed); the update
+                // asks the server its height. The first subscription of files in step: the next message applies, and
+                // nothing is sent.
+                if (subscriptions > 0) {
+                    wallet.filesAt = FilesAt()
+                    missedHeight = null
+                }
+                subscriptions += 1
+                schedule(soon = true)
             }
-            subscriptions += 1
-            schedule(soon = true)
+            if (named?.contains(unshieldedTopic) == true && unshieldedSubscription != UnshieldedTopicState.subscribed) {
+                unshieldedSubscription = UnshieldedTopicState.subscribed
+                topics = topics.filter { it != unshieldedTopic } + unshieldedTopic
+                // The routes up to the acknowledgement's height, then the frames: `changes` since the height the rows are
+                // synced to, or every output for a wallet that holds none. Frames that arrive meanwhile wait.
+                unshieldedGap = true
+                askUnshielded()
+            }
             return wallet.privateReadDue()
+        }
+        if (type == "error") {
+            record(SocketFrameView(at = now, type = type, bytes = raw.length.toLong(), height = null, messages = emptyList()), raw)
+            // The refusal of the unshielded topic: the one that follows the first acknowledgement, or one that names it.
+            // The routes say whether the module is served at all: where they are, the rows are read about every
+            // `tailReadSeconds`.
+            if (unshieldedSent && unshieldedSubscription == UnshieldedTopicState.none &&
+                (filesAcked || frame.error?.message?.contains(unshieldedTopic) == true)
+            ) {
+                unshieldedSubscription = UnshieldedTopicState.refused
+                // Not where a read already found the module not served.
+                if (wallet.unshielded?.served != false) askUnshielded()
+            }
+            return false
         }
         if (type != "height") {
             record(SocketFrameView(at = now, type = type, bytes = raw.length.toLong(), height = null, messages = emptyList()), raw)
@@ -563,7 +913,7 @@ class Follow internal constructor(internal val wallet: Wallet) {
         val number = serial + 1
         val records = ArrayList<SocketMessageView>()
         var applied = false
-        for ((index, message) in read.messages.withIndex()) {
+        for ((index, message) in frame.messages.withIndex()) {
             var view = SocketMessageView(
                 topic = message.topic, height = message.value.height,
                 entries = message.value.entries.map { Pair(it.name, it.bytes.size.toLong()) }, outcome = SocketOutcome.waitingForTheWallet,
@@ -577,7 +927,53 @@ class Follow internal constructor(internal val wallet: Wallet) {
             }
             records.add(view)
         }
-        record(SocketFrameView(at = now, type = type, bytes = raw.length.toLong(), height = records.firstOrNull()?.height, messages = records.toList()), raw)
+        // The unshielded rows: the frame's own height, with the message of this wallet's address when the block changed
+        // something of it. A frame with no such message is a height with no change.
+        val half = wallet.unshielded
+        var mine: UnshieldedChanges? = null
+        var mineIndex: Int? = null
+        var mineCount = 0
+        for (changes in frame.unshielded) {
+            val own = half != null && changes.address == half.address
+            records.add(
+                SocketMessageView(
+                    topic = unshieldedTopic, height = frame.height ?: 0L,
+                    entries = listOf(Pair("created", changes.created.size.toLong()), Pair("spent", changes.spent.size.toLong())),
+                    outcome = if (own) SocketOutcome.waitingForTheWallet else SocketOutcome.notATopicOfThisWallet,
+                ),
+            )
+            if (own) {
+                mineCount += 1
+                mine = mine ?: changes
+                mineIndex = mineIndex ?: (records.size - 1)
+            }
+        }
+        // A frame is placed by its own height and block hash and lists its messages, one at most for this wallet's
+        // address (the server's frames always do): one that does not cannot be placed, and the routes are read.
+        val following = half != null && unshieldedSubscription == UnshieldedTopicState.subscribed
+        val unplaced = following && (frame.height == null || frame.hash == null || !frame.listed || mineCount > 1)
+        if (unplaced) {
+            for (index in records.indices) {
+                val message = records[index]
+                if (message.topic == unshieldedTopic && message.outcome == SocketOutcome.waitingForTheWallet) {
+                    records[index] = message.copy(outcome = SocketOutcome.gap)
+                }
+            }
+        }
+        record(
+            SocketFrameView(
+                at = now, type = type, bytes = raw.length.toLong(), height = records.firstOrNull()?.height ?: frame.height, messages = records.toList(),
+            ),
+            raw,
+        )
+        if (following) {
+            val height = frame.height
+            if (unplaced) {
+                missedUnshielded()
+            } else if (height != null) {
+                unshieldedHeight(UnshieldedHeight(height = height, hash = frame.hash, message = mine, serial = number, index = mineIndex))
+            }
+        }
         if (applied) {
             saveSoon()
             wallet.noteChainsToCheck()
@@ -590,11 +986,18 @@ class Follow internal constructor(internal val wallet: Wallet) {
 
     /**
      * The socket closed. Returns whether to open another, `reconnectSeconds` later: unless stopped. Nothing is replayed
-     * after a reconnect: until then the files' tails are read about every `tailReadSeconds`.
+     * after a reconnect: until then the files' tails are read about every `tailReadSeconds`, and the unshielded rows
+     * with them.
      */
     fun closed(): Boolean {
         connected = false
         socket = null
+        unshieldedSubscription = UnshieldedTopicState.none
+        unshieldedGap = true
+        unshieldedWaiting = emptyList()
+        unshieldedAsked = false
+        unshieldedDueAt = null
+        unshieldedEpoch += 1
         if (stopped) return false
         setState(SocketState.connecting)
         schedule()
@@ -609,6 +1012,8 @@ class Follow internal constructor(internal val wallet: Wallet) {
         stopped = true
         setState(SocketState.stopped)
         dueAt = null
+        unshieldedDueAt = null
+        unshieldedAsked = false
         if (saveAt != null && !holding) {
             saveAt = null
             runCatching { wallet.saveFiles() }
@@ -674,7 +1079,7 @@ class Follow internal constructor(internal val wallet: Wallet) {
                         // A socket the follower no longer uses: its last events are left.
                         if (event.number != current) continue@loop
                         when (val e = event.event) {
-                            TopicSocketEvent.opened -> socket?.send(opened())
+                            TopicSocketEvent.opened -> for (subscription in opened()) socket?.send(subscription)
                             is TopicSocketEvent.message -> received(e.text)
                             TopicSocketEvent.closed -> {
                                 if (!closed()) break@loop

@@ -1,6 +1,7 @@
-// Where the app keeps what it synced and the prover's material: folders under the app's no-backup files folder, the
-// iOS app's Application Support (which it keeps out of device backups). Neither holds a secret: the wallets' stores hold
-// public chain data and the wallet's own records, the material is public.
+// Where the app keeps what it synced, the prover's material and the parameters of dApps' circuits: folders under the
+// app's no-backup files folder, the iOS app's Application Support (which it keeps out of device backups). None holds a
+// secret: the wallets' stores hold public chain data and the wallet's own records; the material and parameters are
+// public.
 //
 // Android's stand-in for the iOS wallet's `FileStorage.applicationSupport()` and `MaterialStore.applicationSupport()`.
 
@@ -9,6 +10,7 @@ package umbra.app
 import android.content.Context
 import umbra.wallet.FileStorage
 import umbra.wallet.MaterialStore
+import uniffi.ps_client.ExpectedMaterialFile
 import java.io.File
 
 object AppFolders {
@@ -30,4 +32,11 @@ object AppFolders {
 
     /** The prover's material (`ProvingMaterial/`). */
     fun materialStore(): MaterialStore = MaterialStore(folder = File(root(), "ProvingMaterial"))
+
+    /**
+     * The parameters file a dApp's circuit needs (`CircuitParameters/`, spec 00104, Part 4): apart from the wallet's
+     * material, every circuit size's file in one folder.
+     */
+    fun circuitParameters(file: ExpectedMaterialFile): MaterialStore =
+        MaterialStore(folder = File(root(), "CircuitParameters"), files = listOf(file))
 }

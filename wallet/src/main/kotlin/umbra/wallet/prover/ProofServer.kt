@@ -21,6 +21,11 @@
 // - **Cancelling** (`cancel`) cancels the requests under way, and `prove` throws.
 // - **No memory rule**: the proofs are the server's work, so the prover does not read the room the system leaves the app
 //   before them (`Prover`).
+// - **A dApp's checks and proofs** (spec 00104, Part 4, Decision 1): `check` posts one body to `<base>/check` and
+//   `proveBodies` posts bodies to `<base>/prove`, and each gives the answers' bytes back; the Rust library makes the
+//   bodies and reads the answers (`circuitCheckBody` and `circuitCheckAnswer`, `circuitProveBody` and
+//   `circuitProofAnswer`, a fee intent's `ProofServerRequests` and `unsealed`). The same client, limits, refusals and
+//   cancelling as `prove`.
 //
 // **The bodies are secrets**: a proof's input holds the coins' secret keys and the Dust secret key, which is why the
 // server must be the user's own. They are zeroed once every request has ended, and the Rust library's own copies when
@@ -62,6 +67,9 @@ class ProofServer(base: String, client: OkHttpClient = shared) {
     /** Where the requests go (`<base>/prove`); null for an address that is refused. */
     val proveUrl: HttpUrl? = proveUrl(this.base)
 
+    /** Where a dApp circuit's checks go (`<base>/check`); null for an address that is refused. */
+    val checkUrl: HttpUrl? = checkUrl(this.base)
+
     /** One request the server answered: the circuit proved, the bytes sent and received, and its time in milliseconds. */
     data class ProofCall(val circuit: String, val up: Int, val down: Int, val ms: Double)
 
@@ -85,7 +93,7 @@ class ProofServer(base: String, client: OkHttpClient = shared) {
     private val running = ArrayList<Call>()
     private var cancelled = false
 
-    /** The requests the server answered in the last `prove`, in the order they were made. */
+    /** The requests the server answered in the last `prove`, `check` or `proveBodies`, in the order they were made. */
     @Volatile
     var calls: List<ProofCall> = emptyList()
         private set
@@ -107,6 +115,13 @@ class ProofServer(base: String, client: OkHttpClient = shared) {
             val root = base.trimEnd('/')
             if (root.any { it.isWhitespace() || it.isISOControl() }) return null
             return "$root/prove".toHttpUrlOrNull()
+        }
+
+        /** The address `POST /check` goes to at `base`, read as `proveUrl` reads it. */
+        fun checkUrl(base: String): HttpUrl? {
+            val root = base.trimEnd('/')
+            if (root.any { it.isWhitespace() || it.isISOControl() }) return null
+            return "$root/check".toHttpUrlOrNull()
         }
 
         /**
@@ -182,7 +197,31 @@ class ProofServer(base: String, client: OkHttpClient = shared) {
         }
     }
 
-    /** Cancels the requests under way, and those not sent yet: `prove` throws. */
+    /**
+     * A dApp circuit's transcript checks at the server (spec 00104, Part 4): `body`, the Rust library's
+     * `circuitCheckBody` for the key location `circuit`, posted to `<base>/check`; the answer's bytes, which the library's
+     * `circuitCheckAnswer` reads. Blocks until the request ends, and throws as `prove` does. The body is the caller's,
+     * who zeroes it.
+     */
+    fun check(body: ByteArray, circuit: String): ByteArray {
+        val url = checkUrl ?: throw WalletError("the proof server's address is not an http:// or https:// address")
+        return send(url, listOf(circuit), listOf(body), verb = "check").single()
+    }
+
+    /**
+     * Proofs at the server from bodies the caller made (spec 00104, Part 4): each of `bodies` (the Rust library's
+     * `circuitProveBody`, or a body of a fee intent's `ProofServerRequests`), for the key location at the same place in
+     * `circuits`, posted to `<base>/prove`, all at once; the answers' bytes in the same order, which the library reads
+     * (`circuitProofAnswer`, `ProofServerRequests.unsealed`). Blocks until every request has ended, and throws as `prove`
+     * does. The bodies are the caller's, who zeroes them.
+     */
+    fun proveBodies(bodies: List<ByteArray>, circuits: List<String>): List<ByteArray> {
+        require(bodies.size == circuits.size) { "one key location a body" }
+        val url = proveUrl ?: throw WalletError("the proof server's address is not an http:// or https:// address")
+        return send(url, circuits, bodies)
+    }
+
+    /** Cancels the requests under way, and those not sent yet: `prove`, `check` and `proveBodies` throw. */
     fun cancel() {
         val calls = lock.withLock {
             cancelled = true
@@ -193,9 +232,10 @@ class ProofServer(base: String, client: OkHttpClient = shared) {
 
     /**
      * Sends every request at once and waits for them all: the answers in the requests' order, or the first failure. It
-     * returns only once no request is under way, as the bodies are read while they are sent.
+     * returns only once no request is under way, as the bodies are read while they are sent. `verb` names what a refusal
+     * was asked to do.
      */
-    private fun send(url: HttpUrl, circuits: List<String>, bodies: List<ByteArray>): List<ByteArray> {
+    private fun send(url: HttpUrl, circuits: List<String>, bodies: List<ByteArray>, verb: String = "prove"): List<ByteArray> {
         val n = bodies.size
         val answers = arrayOfNulls<ByteArray>(n)
         val failures = arrayOfNulls<WalletError>(n)
@@ -235,7 +275,7 @@ class ProofServer(base: String, client: OkHttpClient = shared) {
                                 }
                             } else {
                                 val (bytes, more) = read(r.body, textLimit)
-                                failures[i] = WalletError("the proof server refused to prove ${circuits[i]} (${r.code}): ${text(bytes, cut = more)}")
+                                failures[i] = WalletError("the proof server refused to $verb ${circuits[i]} (${r.code}): ${text(bytes, cut = more)}")
                             }
                         } catch (e: IOException) {
                             failures[i] = if (call.isCanceled()) cancelledError else WalletError("the proof server at $url is unreachable")

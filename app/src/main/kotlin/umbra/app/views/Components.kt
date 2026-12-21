@@ -38,6 +38,7 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -92,6 +93,7 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
@@ -746,6 +748,8 @@ fun FieldBox(
     keyboardType: KeyboardType = KeyboardType.Text,
     enabled: Boolean = true,
     bordered: Boolean = true,
+    /** The keyboard's Done, when given (SwiftUI's `.submitLabel(.done)` and `.onSubmit`). */
+    onDone: (() -> Unit)? = null,
 ) {
     val scheme = LocalScheme.current
     val shape = RoundedCornerShape(6.dp)
@@ -757,7 +761,11 @@ fun FieldBox(
         singleLine = true,
         textStyle = style.copy(color = scheme.primary),
         cursorBrush = SolidColor(scheme.tint),
-        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false, keyboardType = keyboardType),
+        keyboardOptions = KeyboardOptions(
+            capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false, keyboardType = keyboardType,
+            imeAction = if (onDone != null) ImeAction.Done else ImeAction.Default,
+        ),
+        keyboardActions = KeyboardActions(onDone = { onDone?.invoke() }),
         decorationBox = { field ->
             Box(
                 if (bordered) {

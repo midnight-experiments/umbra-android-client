@@ -1,6 +1,7 @@
 // Config's Test buttons (`AddressTests.kt`) against a stand-in server and node on 127.0.0.1: what each reports when the
 // address answers as it should, each failure in the iOS app's words, and the refusal of plain text to an address that
-// is not local, before any request.
+// is not local, before any request. A server's module that answers `404` is named as absent, and the test fails only
+// when the server serves none of the three (`mod-shielded`, `mod-dust`, `mod-unshielded`).
 
 package umbra.app
 
@@ -57,10 +58,16 @@ class AddressTestsTest {
 
     private val subscribes = socket { if (it.contains("\"subscribe\"")) """{"type":"subscribed","topics":["shielded.generations"]}""" else null }
 
+    /** What a served `mod-unshielded` answers a request with no address. */
+    private val noAddress = json("""{"error":"address is required"}""").setResponseCode(400)
+
+    private val notFound = MockResponse().setResponseCode(404)
+
     private fun serve(
         parameters: MockResponse = json("""{"height":"12345","parameters":"00"}"""),
         shielded: MockResponse = json("""{"module":"mod-shielded","genesis":"$genesis","height":12345}"""),
         dust: MockResponse = json("""{"module":"mod-dust","genesis":"$genesis"}"""),
+        unshielded: MockResponse = noAddress,
         topics: MockResponse = subscribes,
     ) {
         server.dispatcher = object : Dispatcher() {
@@ -68,8 +75,9 @@ class AddressTestsTest {
                 "/chain/parameters" -> parameters
                 "/shielded/manifest" -> shielded
                 "/dust/manifest" -> dust
+                "/unshielded/outputs" -> unshielded
                 "/" -> topics
-                else -> MockResponse().setResponseCode(404)
+                else -> notFound
             }
         }
     }
@@ -89,11 +97,13 @@ class AddressTestsTest {
     fun aServerThatAnswersAsUmbraDb() {
         serve()
         assertEquals(
-            "height 12,345; genesis as expected; mod-shielded answers; mod-dust answers; the topics' WebSocket subscribes",
+            "height 12,345; genesis as expected; mod-shielded answers; mod-dust answers; mod-unshielded answers; the topics' WebSocket subscribes",
             runBlocking { AddressTests.server("$base/ \n", genesis = genesis) },
         )
         val requests = (1..server.requestCount).map { server.takeRequest() }
         assertTrue(requests.none { it.getHeader("Cookie") != null || it.getHeader("Authorization") != null })
+        // The unshielded outputs' route is asked with no address.
+        assertEquals(listOf("/unshielded/outputs"), requests.map { it.path!! }.filter { it.startsWith("/unshielded/") })
     }
 
     @Test
@@ -116,11 +126,80 @@ class AddressTestsTest {
 
     @Test
     fun noDustModuleIsSaid() {
-        serve(dust = MockResponse().setResponseCode(404))
+        serve(dust = notFound)
         assertEquals(
-            "height 12,345; genesis as expected; mod-shielded answers; no mod-dust (HTTP 404); the topics' WebSocket subscribes",
+            "height 12,345; genesis as expected; mod-shielded answers; no mod-dust (Dust unavailable); mod-unshielded answers; the topics' " +
+                "WebSocket subscribes",
             runBlocking { AddressTests.server(base, genesis = genesis) },
         )
+    }
+
+    @Test
+    fun noUnshieldedModuleIsSaid() {
+        serve(unshielded = notFound)
+        assertEquals(
+            "height 12,345; genesis as expected; mod-shielded answers; mod-dust answers; no mod-unshielded; the topics' WebSocket subscribes",
+            runBlocking { AddressTests.server(base, genesis = genesis) },
+        )
+    }
+
+    @Test
+    fun noShieldedModuleSubscribesToTheDustsTopic() {
+        val sent = ArrayList<String>()
+        serve(
+            shielded = notFound,
+            topics = socket { text ->
+                synchronized(sent) { sent.add(text) }
+                """{"type":"subscribed","topics":["dust.generations"]}"""
+            },
+        )
+        assertEquals(
+            "height 12,345; no mod-shielded (shielded tokens unavailable); mod-dust answers; mod-unshielded answers; the topics' WebSocket subscribes",
+            runBlocking { AddressTests.server(base, genesis = genesis) },
+        )
+        assertEquals(listOf("""{"type":"subscribe","topics":["dust.generations"]}"""), synchronized(sent) { sent.toList() })
+    }
+
+    @Test
+    fun theUnshieldedModuleAloneOpensTheSocketAndSubscribesToNothing() {
+        val sent = ArrayList<String>()
+        serve(
+            shielded = notFound,
+            dust = notFound,
+            topics = socket { text ->
+                synchronized(sent) { sent.add(text) }
+                null
+            },
+        )
+        assertEquals(
+            "height 12,345; no mod-shielded (shielded tokens unavailable); no mod-dust (Dust unavailable); mod-unshielded answers; the topics' " +
+                "WebSocket opens",
+            runBlocking { AddressTests.server(base, genesis = genesis) },
+        )
+        assertEquals(emptyList<String>(), synchronized(sent) { sent.toList() })
+    }
+
+    @Test
+    fun aServerOfNoneOfTheModulesFails() {
+        serve(shielded = notFound, dust = notFound, unshielded = notFound)
+        assertEquals(
+            "height 12,345; no mod-shielded (shielded tokens unavailable); no mod-dust (Dust unavailable); no mod-unshielded: it serves none of " +
+                "the wallet's modules",
+            failure { AddressTests.server(base, genesis = genesis) },
+        )
+    }
+
+    @Test
+    fun aModuleThatAnswersAnotherStatusFails() {
+        serve(dust = MockResponse().setResponseCode(500))
+        assertEquals("mod-dust: HTTP 500", failure { AddressTests.server(base, genesis = genesis) })
+        serve(shielded = MockResponse().setResponseCode(503))
+        assertEquals("mod-shielded: HTTP 503", failure { AddressTests.server(base, genesis = genesis) })
+        serve(unshielded = MockResponse().setResponseCode(500))
+        assertEquals("mod-unshielded: HTTP 500", failure { AddressTests.server(base, genesis = genesis) })
+        // A `200` is read as JSON.
+        serve(unshielded = MockResponse().setBody("<html>a page</html>"))
+        assertEquals("mod-unshielded: the address answers, but not as an UmbraDB server", failure { AddressTests.server(base, genesis = genesis) })
     }
 
     @Test
@@ -137,8 +216,8 @@ class AddressTestsTest {
     fun aTopicsSocketThatDoesNotSubscribe() {
         serve(topics = socket { "not json" })
         assertEquals(
-            "height 12,345; genesis as expected; mod-shielded answers; mod-dust answers; but the topics' WebSocket at $socketAddress: answered, " +
-                "but not as the topics",
+            "height 12,345; genesis as expected; mod-shielded answers; mod-dust answers; mod-unshielded answers; but the topics' WebSocket at " +
+                "$socketAddress: answered, but not as the topics",
             failure { AddressTests.server(base, genesis = genesis) },
         )
         serve(topics = MockResponse().setResponseCode(404))

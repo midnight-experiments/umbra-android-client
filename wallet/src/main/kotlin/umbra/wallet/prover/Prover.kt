@@ -4,8 +4,9 @@
 // the web wallet posts the unproved transaction to `/prove`, the app proves it on the device.
 //
 // - **A request** has an identifier and a state: waiting, proving, then done, failed or cancelled. It takes an unproved
-//   transaction (a transfer's `DraftedTransfer`, or one of the synthetic test transactions) and gives the proved, bound
-//   transaction and its hash (`transactionHash`, what the web wallet marks a transfer's spent coins with), or an error.
+//   transaction (a transfer's `DraftedTransfer` or `DraftedUnshieldedTransfer`, or one of the synthetic test
+//   transactions) and gives the proved, bound transaction and its hash (`transactionHash`, what the web wallet marks a
+//   transfer's spent coins with), or an error.
 //   It records the time the proofs took, the threads, the process's peak memory during the proofs, and the room the
 //   system reported for the app before they started.
 // - **One request at a time**, in the order they were made, on a thread of the prover's own: the prover's thread pools
@@ -52,7 +53,8 @@ import kotlin.concurrent.withLock
 
 /**
  * An unproved transaction the prover can take: its bytes reached only inside `withTransaction`, and zeroed by `clear`.
- * A transfer's `DraftedTransfer` (`send/Transfer.kt`) is one.
+ * A transfer's `DraftedTransfer` (`send/Transfer.kt`) is one, and so is an unshielded transfer's
+ * `DraftedUnshieldedTransfer` (`send/UnshieldedTransfer.kt`).
  */
 interface UnprovedTransaction {
     fun <T> withTransaction(body: (ByteArray) -> T): T
@@ -203,14 +205,31 @@ class Prover(
     private val requests = HashMap<UUID, ProvingRequest>()
     private val transactions = HashMap<UUID, UnprovedTransaction>()
     private val servers = HashMap<UUID, ProofServer>()
+
+    /** A request's own prove and hash functions and memory, when it has them (a dApp's fee intent or circuit). */
+    private class Own(val prove: ProveFunction?, val hash: HashFunction?, val needed: ULong?)
+
+    private val own = HashMap<UUID, Own>()
     private val waiters = HashMap<UUID, MutableList<CompletableDeferred<ProvingRequest?>>>()
 
     /**
      * A request to prove `transaction` with `threads` threads (1 to `maxThreads`), proved after those made before it:
      * in the app, or at `server` when one is given (with no memory rule). The prover clears the transaction when the
      * request ends.
+     * `prove`, `hash` and `neededMemory`, when given, stand for the prover's own for this request alone: a dApp's fee
+     * intent is proved without being sealed, a dApp's circuit gives a proof and no transaction (spec 00099, Part 4).
+     * With `server` too, `prove` stands for the server's proofs (`ProofServer.prove`): the request is still the
+     * server's (no memory rule, cancelling cancels the server's requests), and `neededMemory` is not used.
      */
-    fun submit(transaction: UnprovedTransaction, label: String, threads: Int = defaultThreads, server: ProofServer? = null): ProvingRequest {
+    fun submit(
+        transaction: UnprovedTransaction,
+        label: String,
+        threads: Int = defaultThreads,
+        server: ProofServer? = null,
+        prove: ProveFunction? = null,
+        hash: HashFunction? = null,
+        neededMemory: ULong? = null,
+    ): ProvingRequest {
         val request = ProvingRequest(
             id = UUID.randomUUID(), label = label, threads = maxOf(1, minOf(threads, maxThreads)), server = server?.base,
         )
@@ -218,6 +237,7 @@ class Prover(
             requests[request.id] = request
             transactions[request.id] = transaction
             if (server != null) servers[request.id] = server
+            if (prove != null || hash != null || neededMemory != null) own[request.id] = Own(prove, hash, neededMemory)
         }
         tell(request)
         queue.execute { run(request.id) }
@@ -308,6 +328,10 @@ class Prover(
         if (r.state != ProvingState.waiting) return
         val transaction = lock.withLock { transactions[id] } ?: return
         val server = lock.withLock { servers[id] }
+        val own = lock.withLock { own[id] }
+        val ownProve = own?.prove
+        val hash = own?.hash ?: this.hash
+        val needed = own?.needed ?: this.needed
 
         if (server == null) {
             // The room the system leaves the app, before anything is allocated.
@@ -333,7 +357,13 @@ class Prover(
         val result: Result<ByteArray> = try {
             val threads = r.threads.toUInt()
             Result.success(
-                transaction.withTransaction { unproven -> if (server != null) server.prove(unproven) else prove(unproven, threads) },
+                transaction.withTransaction { unproven ->
+                    when {
+                        ownProve != null -> ownProve(unproven, threads)
+                        server != null -> server.prove(unproven)
+                        else -> prove(unproven, threads)
+                    }
+                },
             )
         } catch (e: Throwable) {
             Result.failure(e)
@@ -398,6 +428,7 @@ class Prover(
         lock.withLock {
             transaction = transactions.remove(id)
             servers.remove(id)
+            own.remove(id)
             waiting = waiters.remove(id) ?: emptyList()
             ended = requests[id]
         }

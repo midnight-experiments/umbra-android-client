@@ -9,7 +9,9 @@
 // scene phase does here.
 //
 // The sheets, the status's popover, Logout's alert and the menus are drawn in the activity's one window, over the
-// screens, and the cover over all of them: no other window holds what the app shows.
+// screens, and the cover over all of them: no other window holds what the app shows. A dApp opened from Config → dApps
+// shows in its modal over all of them, under the cover (spec 00104, Part 4); its session ends at Close, at a logout,
+// with another wallet, and at a change of network or server.
 //
 // Ported from the iOS wallet's App/UmbraWalletApp/Views/RootView.swift and Views/TabBarHints.swift.
 
@@ -46,9 +48,12 @@ import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -69,6 +74,7 @@ import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
+import kotlinx.coroutines.flow.drop
 
 /** What TalkBack says of Receive and Send after their names: what a tap does (the iOS app's `TabBarHints`). */
 val actionHints = mapOf(
@@ -80,18 +86,26 @@ val actionHints = mapOf(
 @Composable
 fun RootView() {
     val model = LocalModel.current
+    val connector = LocalConnector.current
     val overlays = remember { Overlays() }
     val sheet = model.sheet
+    val dapp = connector.session
     val sheetScheme = if (isSystemInDarkTheme()) Scheme.dark else Scheme.light
-    SystemBars(lightBars = if (sheet != null) !sheetScheme.dark else !context(model.tab).dark)
+    SystemBars(lightBars = if (dapp != null || sheet != null) !sheetScheme.dark else !context(model.tab).dark)
+    // The dApp's session ends with the wallet it may reach: at a logout, with another wallet, network or server.
+    LaunchedEffect(connector) {
+        snapshotFlow { Triple(model.state?.let { it.view.walletId }, model.config.network, model.config.server) }
+            .drop(1)
+            .collect { connector.walletChanged() }
+    }
 
     CompositionLocalProvider(LocalOverlays provides overlays) {
         val resumed = rememberResumed()
         Box(Modifier.fillMaxSize().semantics { testTagsAsResourceId = true }) {
             // Under the privacy cover nothing is left for TalkBack either.
             Box(Modifier.fillMaxSize().then(if (resumed) Modifier else Modifier.clearAndSetSemantics {})) {
-                // What lies under a sheet or a layer is left out for TalkBack, as it is not reached.
-                val covered = sheet != null || overlays.shown
+                // What lies under a sheet, a layer or the dApp modal is left out for TalkBack, as it is not reached.
+                val covered = sheet != null || overlays.shown || dapp != null
                 Column(Modifier.fillMaxSize().then(if (covered) Modifier.clearAndSetSemantics {} else Modifier)) {
                     Box(Modifier.weight(1f).fillMaxWidth()) {
                         when (model.tab) {
@@ -104,7 +118,7 @@ fun RootView() {
                 }
                 if (sheet != null) {
                     // A layer over the sheet (its menu, the address book) leaves the sheet out for TalkBack too.
-                    Box(Modifier.fillMaxSize().then(if (overlays.shown) Modifier.clearAndSetSemantics {} else Modifier)) {
+                    Box(Modifier.fillMaxSize().then(if (overlays.shown || dapp != null) Modifier.clearAndSetSemantics {} else Modifier)) {
                         CompositionLocalProvider(LocalScheme provides sheetScheme) {
                             when (sheet) {
                                 Sheet.receive -> ReceiveSheet()
@@ -115,7 +129,9 @@ fun RootView() {
                         }
                     }
                 }
-                OverlayLayer(overlays)
+                Box(Modifier.fillMaxSize().then(if (dapp != null) Modifier.clearAndSetSemantics {} else Modifier)) { OverlayLayer(overlays) }
+                // A dApp from Config → dApps: a WebView of its own for each session.
+                if (dapp != null) key(dapp.id) { DappModal(dapp) { connector.close() } }
             }
             if (!resumed) PrivacyCover()
         }

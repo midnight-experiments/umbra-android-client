@@ -31,7 +31,10 @@ import umbra.client.JSONNumber
 import umbra.client.JSONValue
 import umbra.wallet.ChainView
 import umbra.wallet.CoinView
+import umbra.wallet.ConnectorError
+import umbra.wallet.ConnectorErrorCode
 import umbra.wallet.CostTotals
+import umbra.wallet.DraftedDappBalance
 import umbra.wallet.DraftedTransfer
 import umbra.wallet.DraftedUnshieldedTransfer
 import umbra.wallet.DustView
@@ -66,6 +69,7 @@ import umbra.wallet.addressesView
 import umbra.wallet.currentMilliseconds
 import umbra.wallet.isoString
 import umbra.wallet.keysFromSecret
+import umbra.wallet.multiplyDecimal
 import umbra.wallet.nightTokenType
 import umbra.wallet.preprodGenesis
 import uniffi.ps_client.TransferRequest
@@ -239,10 +243,13 @@ class FixtureWallet(private val server: String, private val options: WalletOptio
             if (i >= 0) balances[i] = TokenBalance(type = c.type, value = addDecimal(balances[i].value, c.value)) else balances.add(TokenBalance(c.type, c.value))
         }
         val synced = reports.isNotEmpty() && !forgotten
+        val chains = if (synced && !alone) listOf(chain(1051, steps = 0), chain(1052, steps = 42)) else emptyList()
+        // The cap as the library's view gives it: the NIGHT behind each chain not spent, times the ratio below.
+        val cap = chains.filter { it.nightSpentTime == null }.fold("0") { total, c -> addDecimal(total, multiplyDecimal(c.nightValue, 5_000_000_000uL)) }
         val dust = DustView(
             height = if (synced && !alone) height else null, blockTime = "2026-12-01T00:00:00Z", eraFirstHeight = 3_400_000,
-            chains = if (synced && !alone) listOf(chain(1051, steps = 0), chain(1052, steps = 42)) else emptyList(),
-            balance = if (synced && !alone) "50000000000000000000" else "0", at = isoString(milliseconds = currentMilliseconds()), pending = 0,
+            chains = chains, balance = if (synced && !alone) "50000000000000000000" else "0", cap = cap,
+            at = isoString(milliseconds = currentMilliseconds()), pending = 0,
         )
         val parameters = JSONValue.`object`(
             listOf(
@@ -390,4 +397,7 @@ class FixtureWallet(private val server: String, private val options: WalletOptio
     override fun markSent(hash: String?, positions: List<Long>, outputs: List<String>, chain: Long?) {}
 
     override fun record(transfer: SentTransfer) {}
+
+    override fun draftDappBalance(transaction: ByteArray, now: ULong): DraftedDappBalance =
+        throw ConnectorError(ConnectorErrorCode.insufficientFunds, "this fixture wallet's Dust is made up: it cannot pay a fee")
 }

@@ -25,4 +25,6 @@ object Fixtures {
     fun resetIfAsked(context: Context) {}
 
     fun resetProverIfAsked() {}
+
+    fun dapps(kept: List<String>): List<String> = kept
 }

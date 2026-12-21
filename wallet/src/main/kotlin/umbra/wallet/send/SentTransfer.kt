@@ -6,7 +6,10 @@
 //   shielded transfer: the records kept before unshielded transfers existed read as shielded), the token, the amount
 //   and the recipient, the fee and the Dust chain that paid it, until when the chain takes it (`goodUntil`), the node's
 //   verdict (`submitted`, `in block`, `finalized`, `refused`, or `unknown` when the node did not say), the blocks that
-//   took it with the times from the submission, and the reason of a failure. Beside the web wallet's fields it keeps
+//   took it with the times from the submission, and the reason of a failure. A transaction built for a dApp and handed
+//   back to its page unsubmitted (spec 00099, Part 4) is kept too, with the page's origin (`dapp`) and the verdict
+//   `returned` until the page has the wallet submit it: a transfer the page asked for (`makeTransfer`), or the fee of
+//   the page's own transaction (kind `fee`, which spends a Dust chain and no coin). Beside the web wallet's fields it keeps
 //   the coins it spends (their positions) or, for an unshielded transfer, its outputs (as the web wallet keeps them),
 //   the change, which Details shows, and what settling found (`settled`). The records are JSON at
 //   `<wallet prefix>/transfers.json` (the web wallet's `<prefix>/transfers`), so Logout, which deletes everything under
@@ -53,6 +56,10 @@ enum class SentStatus(val rawValue: String) {
 
     @SerialName("unknown")
     unknown("unknown"),
+
+    /** Built for a dApp and handed back to its page, not submitted by the wallet. */
+    @SerialName("returned")
+    returned("returned"),
     ;
 
     companion object {
@@ -74,7 +81,8 @@ data class SentTransfer(
     val at: String,
     /**
      * `unshielded` for a transfer of unshielded outputs; null for a shielded one, as the web wallet writes it (a record
-     * kept before unshielded transfers existed has none, and reads as shielded).
+     * kept before unshielded transfers existed has none, and reads as shielded); `fee` for the fee of a dApp's
+     * transaction.
      */
     val kind: String? = null,
     /** The token type, hex. */
@@ -111,12 +119,17 @@ data class SentTransfer(
      * no longer take it and the coins or outputs it marked were freed. Null until then.
      */
     val settled: String? = null,
+    /** The origin of the dApp's page it was built for; null for a transfer from the Send sheet. */
+    val dapp: String? = null,
 ) {
     /** The height of the block that holds it, finalized or not. */
     val height: Long? get() = finalized?.height ?: inBlock?.height
 
     /** Whether it spends unshielded outputs: its token is an unshielded token. */
     val isUnshielded: Boolean get() = kind == "unshielded"
+
+    /** Whether it is the fee of a dApp's transaction: it spends a Dust chain alone. */
+    val isFee: Boolean get() = kind == "fee"
 
     /** As the web wallet's view writes a record: its keys in the order the record is built, absent fields left out. */
     val json: JSONValue
@@ -141,6 +154,7 @@ data class SentTransfer(
             outputs?.let { o -> m.add("outputs" to JSONValue.array(o.map { JSONValue.string(it) })) }
             m.add("change" to (change?.let { JSONValue.string(it) } ?: JSONValue.`null`))
             settled?.let { m.add("settled" to JSONValue.string(it)) }
+            dapp?.let { m.add("dapp" to JSONValue.string(it)) }
             return JSONValue.`object`(m.toList())
         }
 }

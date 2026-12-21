@@ -12,8 +12,8 @@
 //
 // The last proof made on this device (its time, its number of proofs, its threads) is kept in the settings: the Send
 // sheet's review estimates a transfer's proofs from it, and says when there is none. A transfer proved at the proof
-// server Config sets (`proveTransfer`'s `server`) goes through the same prover, one request at a time with the others,
-// and is not a proof made on this device: its time is not kept.
+// server Config sets (`proveTransfer`'s `server`), or a dApp's fee or circuit (`proveForDapp`'s), goes through the same
+// prover, one request at a time with the others, and is not a proof made on this device: its time is not kept.
 //
 // The prover proves with the Rust library's `prove` and the material, read and checked from the store at the first
 // proof and kept until the material is downloaded again or deleted. In debug builds the UI tests' `-UmbraUITestReset`
@@ -47,8 +47,10 @@ import umbra.wallet.ProvingState
 import umbra.wallet.TestTransaction
 import umbra.wallet.UnprovedTransaction
 import umbra.wallet.WalletError
+import uniffi.ps_client.ProofServerRequests
 import uniffi.ps_client.ProvingMaterial
 import uniffi.ps_client.prove
+import uniffi.ps_client.proveUnsealed
 import java.io.File
 import java.net.URI
 import java.time.Instant
@@ -273,6 +275,65 @@ class ProverModel(context: Context) {
         proofCounts[r.id] = proofs
         show(r)
         return r.id
+    }
+
+    /**
+     * A dApp's request (spec 00104, Part 4), proved with the threads set after the requests made before it: the fee
+     * intent of a dApp's transaction, proved without sealing (`proveUnsealed`, with the wallet's material), or one of the
+     * dApp's circuits (`prove` given, which holds its material; `hash` gives no hash for a proof that is no transaction).
+     * `proofs` counts toward the time a transfer's proofs are estimated at only for a fee intent.
+     * With `server` (Config's proof server, Decision 1), the request is the server's, as a transfer's at a proof server
+     * is: the fee intent's proofs are made there and bound without sealing (`unsealedAt`), and a circuit's `prove` posts to
+     * the same server, which a cancellation cancels.
+     */
+    fun proveForDapp(
+        unproved: UnprovedTransaction,
+        label: String,
+        prove: Prover.ProveFunction? = null,
+        hash: Prover.HashFunction? = null,
+        neededMemory: ULong? = null,
+        proofs: Int?,
+        server: ProofServer? = null,
+    ): UUID {
+        val cache = cache
+        val fee = if (server == null) {
+            Prover.ProveFunction { unproven, threads -> proveUnsealed(unproven = unproven, material = cache.get(), threads = threads) }
+        } else {
+            Prover.ProveFunction { unproven, _ -> unsealedAt(server, unproven) }
+        }
+        val r = prover.submit(
+            unproved, label = label, threads = threads, server = server, prove = prove ?: fee, hash = hash ?: Prover.HashFunction { "" },
+            neededMemory = neededMemory,
+        )
+        if (proofs != null) proofCounts[r.id] = proofs
+        show(r)
+        return r.id
+    }
+
+    /** The wallet's own proving material, read and checked (the files must be held). */
+    fun walletMaterial(): ProvingMaterial = cache.get()
+
+    /**
+     * A dApp's fee intent (`unproven`, a secret) proved at `server` and bound without sealing (Decision 1): the Rust
+     * library's requests for it (a Dust spend's proof), posted to the server's `/prove`, and the answers bound as
+     * `proveUnsealed` gives them in the app, which `sealDappBalance` takes. The bodies are zeroed once every request has
+     * ended, and the library's own copies when its requests are closed.
+     */
+    private fun unsealedAt(server: ProofServer, unproven: ByteArray): ByteArray {
+        val requests = ProofServerRequests(unproven)
+        try {
+            val n = requests.count().toInt()
+            val circuits = List(n) { requests.keyLocation(it.toUInt()) }
+            val bodies = ArrayList<ByteArray>(n)
+            try {
+                for (i in 0 until n) bodies.add(requests.body(i.toUInt()))
+                return requests.unsealed(unproven, server.proveBodies(bodies, circuits))
+            } finally {
+                for (b in bodies) b.fill(0)
+            }
+        } finally {
+            requests.close()
+        }
     }
 
     /** Waits until a request ends; null for one this prover never made. */

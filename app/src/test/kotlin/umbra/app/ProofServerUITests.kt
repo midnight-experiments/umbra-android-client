@@ -36,8 +36,11 @@ import org.junit.Test
 import java.net.ServerSocket
 import java.util.Collections
 
-/** A stand-in proof server: its version and readiness, and an empty proof for each `/prove`; every request recorded. */
-private class StandInProofServer {
+/**
+ * A stand-in proof server: its version and readiness, an empty proof for each `/prove`, and for each `/check` the answer a
+ * proof server gives the example dApp counter's check (`DappProofServerTests`); every request recorded.
+ */
+internal class StandInProofServer {
     data class Seen(val method: String, val path: String, val contentType: String?, val bytes: Int)
 
     val seen: MutableList<Seen> = Collections.synchronizedList(ArrayList())
@@ -55,6 +58,8 @@ private class StandInProofServer {
                         .setBody("""{"status":"ok","jobsProcessing":1,"jobsPending":0,"jobCapacity":4,"timestamp":"2026-12-20T00:00:00Z"}""")
                     // `midnight:proof-versioned:`, version 1 and an empty proof.
                     "/prove" -> MockResponse().setBody(Buffer().write("6d69646e696768743a70726f6f662d76657273696f6e65643a0100".chunked(2).map { it.toInt(16).toByte() }.toByteArray()))
+                    // `midnight:vec(option(u64)):` and three absent values: the counter's three skipped transcript checks.
+                    "/check" -> MockResponse().setBody(Buffer().write("6d69646e696768743a766563286f7074696f6e2875363429293a0c000000".chunked(2).map { it.toInt(16).toByte() }.toByteArray()))
                     else -> MockResponse().setResponseCode(404)
                 }
             }

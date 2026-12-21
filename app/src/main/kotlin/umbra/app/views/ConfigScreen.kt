@@ -4,9 +4,10 @@
 // Test (Android's own, as the web wallet's: the iOS app has none), saying that such a server is given the coins' secret
 // keys; the proving material's source; the network and the genesis expected; the start date, the padding of the PIR calls,
 // keeping synced data, the following of new heights and its interval; Save Changes (and Sync, with a wallet open) and
-// Restore Default Settings, each on a row of its own; and for an open wallet, Logout, which deletes its key and
-// everything synced for it after a confirmation that its words open it again. Logout is offered whatever runs: what runs
-// is stopped, and its confirmation says so.
+// Restore Default Settings, each on a row of its own; for an open wallet, Logout, which deletes its key and everything
+// synced for it after a confirmation that its words open it again; and last, dApps, the list of dApp addresses opened
+// in the dApp modal (spec 00104, Part 4), on a screen shown in Config's place. Logout is offered whatever runs: what
+// runs is stopped, and its confirmation says so.
 //
 // What is typed is kept while the screen is left, and applied only by Save Changes. The scan of the commitments file is
 // not chosen here: Android's runs on the CPU's threads.
@@ -28,8 +29,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
 import androidx.compose.material3.SelectableDates
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberDatePickerState
@@ -59,14 +63,20 @@ import java.util.Locale
 @Composable
 fun ConfigScreen() {
     val model = LocalModel.current
+    val connector = LocalConnector.current
     // Whether Logout's confirmation shows.
     var confirmingLogout by remember { mutableStateOf(false) }
+    if (connector.screenShown) {
+        DappsScreen()
+        return
+    }
     FormList {
         addresses()
         network()
         sync()
         actions()
         model.state?.let { thisWallet(it, onLogout = { confirmingLogout = true }) }
+        dapps()
     }
     if (confirmingLogout) {
         Overlay {
@@ -419,6 +429,28 @@ private fun thisWallet(s: WalletState, onLogout: () -> Unit) {
             style = Fonts.caption,
             color = LocalScheme.current.secondary,
         )
+    }
+}
+
+// dApps.
+
+/** The dApps the user added (spec 00104, Part 4), on a screen of their own. */
+@Composable
+private fun dapps() {
+    val connector = LocalConnector.current
+    FormSection(header = { header("dApps") }) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clickable(role = Role.Button) { connector.screenShown = true }
+                .testTag("dapps")
+                .padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("dApps", Modifier.weight(1f))
+            Text(if (connector.dapps.isEmpty()) "none" else "${connector.dapps.size}", color = LocalScheme.current.secondary)
+            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = LocalScheme.current.secondary)
+        }
     }
 }
 

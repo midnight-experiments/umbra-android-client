@@ -1164,11 +1164,15 @@ class Wallet private constructor(
         val parameters = d.state.manifest?.let { dustParameters(it) }
         val now = (at / 1000).toULong()
         var balance = "0"
+        var cap = "0"
         val chains = ArrayList<ChainView>()
         for (chain in d.state.chains) {
             val parts = firstCoinRecordParts(chain.record)
             var value = "0"
             var perSecond = "0"
+            if (parameters != null && parts.spentTime == null) {
+                cap = addDecimal(cap, multiplyDecimal(parts.nightValue.toString(), parameters.nightDustRatio))
+            }
             if (parameters != null) {
                 value = chainValue(owner = owner, chain = chain, now = now, parameters = parameters)
                 // An empty coin made now, valued a second later.
@@ -1192,7 +1196,7 @@ class Wallet private constructor(
         }
         return DustView(
             height = d.state.manifest?.height, blockTime = d.state.manifest?.blockTime, eraFirstHeight = d.state.manifest?.eraFirstHeight,
-            chains = chains.toList(), balance = balance, at = isoString(milliseconds = at), pending = d.state.candidates.size.toLong(),
+            chains = chains.toList(), balance = balance, cap = cap, at = isoString(milliseconds = at), pending = d.state.candidates.size.toLong(),
         )
     }
 

@@ -59,6 +59,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import umbra.wallet.ClosableStorage
+import umbra.wallet.DraftedDappBalance
 import umbra.wallet.DraftedTransfer
 import umbra.wallet.DraftedUnshieldedTransfer
 import umbra.wallet.SentTransfer
@@ -78,6 +79,7 @@ import umbra.wallet.WalletOptions
 import umbra.wallet.WalletView
 import umbra.wallet.currentMilliseconds
 import umbra.wallet.draft
+import umbra.wallet.draftDappBalance
 import umbra.wallet.draftUnshielded
 import umbra.wallet.markSent
 import umbra.wallet.record
@@ -209,6 +211,14 @@ interface OpenWallet {
 
     /** Keeps a transfer's record (a new one, or one with the same hash replaced). */
     fun record(transfer: SentTransfer)
+
+    // A dApp's transaction (spec 00104, Part 4).
+
+    /**
+     * The Dust fee of a dApp's proven, unbound `transaction`, drafted from the last sync at `now` (seconds since 1970);
+     * throws a `ConnectorError`.
+     */
+    fun draftDappBalance(transaction: ByteArray, now: ULong): DraftedDappBalance
 }
 
 /** The live `Wallet` as an `OpenWallet` (the Swift's `extension Wallet: OpenWallet`). */
@@ -251,6 +261,8 @@ class LiveWallet(val wallet: Wallet) : OpenWallet {
         wallet.markSent(hash, positions = positions, outputs = outputs, chain = chain)
 
     override fun record(transfer: SentTransfer) = wallet.record(transfer)
+
+    override fun draftDappBalance(transaction: ByteArray, now: ULong): DraftedDappBalance = wallet.draftDappBalance(transaction, now)
 }
 
 /**

@@ -69,7 +69,7 @@ private fun isHexDigit(c: Char): Boolean =
     c in '0'..'9' || c in 'a'..'f' || c in 'A'..'F' || c in '０'..'９' || c in 'Ａ'..'Ｆ' || c in 'ａ'..'ｆ'
 
 /** Swift's `trimmingCharacters(in: .whitespacesAndNewlines)`: Unicode's separators, U+0009 to U+000D and U+0085. */
-private fun trimmingWhitespacesAndNewlines(text: String): String {
+internal fun trimmingWhitespacesAndNewlines(text: String): String {
     fun isSpace(c: Char): Boolean = when (c.category) {
         CharCategory.SPACE_SEPARATOR, CharCategory.LINE_SEPARATOR, CharCategory.PARAGRAPH_SEPARATOR -> true
         else -> c in '\u0009'..'\u000D' || c == '\u0085'

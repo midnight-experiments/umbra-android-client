@@ -22,7 +22,8 @@ the device. It is the iOS wallet ([umbra-ios-client](https://github.com/midnight
 | Receive | The shielded, unshielded and Dust addresses, each with Copy |
 | Send | A shielded token to a shielded address, typed or picked from the address book, or NIGHT or another unshielded token to an unshielded address while their reading is on; reviewed, proved on the device and submitted to a Midnight node |
 | Details | Each sync phase by phase with every request the server received, the WebSocket, the scan, the ledger parameters, the transfers sent, the prover |
-| Config | The servers, the network, the start date, the padding of the PIR calls, the following of new heights; Logout |
+| Config | The servers, the network, the start date, the padding of the PIR calls, the following of new heights; Logout; the dApps' addresses |
+| dApps | A dApp's page opened in the app, which reaches the wallet through the DApp Connector API 4.1.0: the connection and each transaction approved in the app, a dApp's fee paid in Dust and its circuits proved where Config's Prover says |
 
 ## Quick start
 
@@ -165,21 +166,24 @@ Two Gradle modules (Android Gradle plugin 8.7.3, Kotlin 2.0.21, compileSdk 35, m
   - **`umbra.client`**: UmbraDB's private-sync client library: the table layout, the manifest, the record formats, the
     date map, the Merkle paths, the IPIR+SP sizes.
   - **`umbra.wallet`**: the wallet: the shielded and Dust syncs, the unshielded outputs, the following of new heights,
-    storage, the transfer, the node's client and the prover. `scripts/umbra-sync.sh` runs one sync of a wallet on the
+    storage, the transfer, the node's client, the prover, and the dApp connector's values, gate and approvals. `scripts/umbra-sync.sh` runs one sync of a wallet on the
     Mac's JVM and writes its reading as JSON, as the iOS wallet's `umbra-sync` does.
-- **`app`**: the Compose screens, the Keystore store, the configuration and the transfer's model, over `wallet`.
+- **`app`**: the Compose screens, the Keystore store, the configuration, the transfer's model and the dApp modal with
+  its WebView bridge, over `wallet`.
 
 | Path | What |
 |---|---|
 | `settings.gradle.kts`, `build.gradle.kts`, `gradlew` | The two modules; the Gradle wrapper (8.10.2) |
 | `wallet/src/main/kotlin/umbra/client/` | UmbraDB's private-sync client library in Kotlin |
-| `wallet/src/main/kotlin/umbra/wallet/` | The wallet: `sync/`, `Follow.kt`, `net/`, `pir/`, `storage/`, `send/`, `prover/` |
+| `wallet/src/main/kotlin/umbra/wallet/` | The wallet: `sync/`, `Follow.kt`, `net/`, `pir/`, `storage/`, `send/`, `prover/`, `connector/` |
 | `wallet/src/main/jniLibs/`, `wallet/src/main/kotlin/uniffi/` | The Rust library and its bindings, copied in by `scripts/build-library.sh` (not committed) |
 | `wallet/src/test/` | The library's tests on the JVM; `resources/fixtures/` holds recorded and made-up data only |
 | `wallet/src/androidTest/` | The library's tests on a device or emulator |
-| `app/src/main/kotlin/umbra/app/` | The app: `model/` (the wallet's model, the Keystore store, the configuration, the transfer) and `views/` |
+| `app/src/main/kotlin/umbra/app/` | The app: `model/` (the wallet's model, the Keystore store, the configuration, the transfer), `views/` and `connector/` (the dApps) |
+| `app/src/main/resources/umbra/app/` | The script the dApp modal adds to every page |
 | `app/src/debug/` | The screen tests' fixtures, in debug builds only |
 | `app/src/test/` | The app's tests on the JVM: the models', and the screens' under Robolectric |
+| `app/src/androidTest/` | The app's tests on a device or emulator: the Keystore's, and the dApps' |
 | `vendor/umbradb/` | UmbraDB's private-sync test vectors, their licence and the commit they come from |
 | `scripts/` | Building, the tests, the comparisons with the iOS and web wallets, and the stand-in servers the tests use |
 | `LICENSE-APACHE`, `LICENSE-MIT`, `NOTICE` | The two licences, and what the repository holds or links of others |
@@ -245,6 +249,41 @@ requests; with a proof server set, to that server, the proofs' inputs. The unpro
 the proofs need: it is never written or sent, the proofs' inputs made from it go to the proof server Config names
 alone, and it is cleared when the proof ends.
 
+## dApps
+
+Config's last section, dApps, lists the dApp addresses added there: an `https` address, or plain `http` for an address
+of this device or the local network. A tap opens one in a modal over the app, the page in the system WebView over the
+whole screen and a bar at the bottom with its address and Close. The page finds the wallet in `window.midnight` under
+the wallet's own key, as the DApp Connector API 4.1.0 describes it, with the iOS and web wallets' methods, refusals and
+approvals:
+
+- `connect` and each transaction ask for the user's approval, in the app, one at a time, naming the page's origin; a
+  refusal answers `Rejected`;
+- `makeTransfer` and `balanceUnsealedTransaction` hand a transaction back unsubmitted, its fee paid in Dust from the
+  wallet and proved where Config's Prover says; the coins or the Dust chain it spends are held until a sync sees them
+  spent or the chain stops taking it;
+- `submitTransaction` sends bytes this connection was handed without a second approval, and asks before any other;
+- a dApp's circuits are checked and proved from the page's own key material, never the wallet's own circuits, within
+  2^15 rows, ZKIR 4 MiB, prover key 32 MiB, verifier key 1 MiB, proof input 16 MiB, 64 MiB of key material per page
+  and 4 circuits at a time;
+- with Config's Prover at a proof server, a dApp's fee, its transfer and its circuits are proved there and its checks
+  made there (`/check`), the page's key material sent in the requests, and the app reads no proving material and
+  fetches no circuit's parameters;
+- `getUnshieldedBalances`, `getTxHistory`, `signData`, `balanceSealedTransaction` and `makeIntent` are refused as not
+  implemented.
+
+The bridge is `androidx.webkit`'s: a script added at every document's start gives the entry to the top frame only, and
+a message listener takes the page's calls, each with an id, answered through the document's reply proxy; the app asks
+the page for a circuit's key material the same way. A call from a frame, from another origin, through an earlier
+document's proxy, or after the session ended is refused. A navigation of the main frame ends the page's calls,
+approvals and connection; Close, Back (unless an approval shows), a logout, another wallet, network or server end the
+session; when the WebView's renderer ends, a new WebView loads the dApp's address and the page connects again. A turn
+of the screen, a keyboard or night mode keeps the page and its session. Plain `http` to an address that is not local is
+refused, for a page and for each resource it loads, by the rule the dApps' list takes an address with (a `.localhost`
+name is local here, unlike for the app's own requests). The page keeps its storage in the WebView's default profile, across
+launches and logouts. A device whose system WebView lacks the script at a document's start or the message listener
+opens no dApp, and the dApps screen says so.
+
 ## Measured
 
 On an Apple M4 Max, the wallet on the Mac's JVM over the Mac's build of the Rust library; no figure is from a phone.
@@ -274,14 +313,35 @@ and the proving material's source (`app-stand-in-tests.sh`). Every stand-in list
 a test wallet's words: a live test reads them from an environment variable it is given the name of, and never prints
 them.
 
+The dApp connection is tested in two places. `DappSessionTests`, under Robolectric, gives a session the messages a
+WebView would, through made-up reply proxies: a frame, another origin, an earlier document's proxy, a call and an ask
+whose document ended, a session ended; `DappProofServerTests` does the same on the transfer fixture with Config's
+Prover at a stand-in proof server, which proves the example dApp counter's fee and circuit and answers its check, with
+no material on the device. `DappUITests`, instrumented tests on the emulator, open Android's copy of the
+stand-in dApp page (`stand-in-dapp.mjs`) and the example dApp, served apart, in the modal, the page's lines read and
+its buttons clicked through the WebView's JavaScript; `scripts/dapp-tests.sh` builds the app from clean, starts the
+stand-in page, node and material on `127.0.0.1`, reverses their ports to the emulator (`adb reverse`), runs the tests and
+removes the reverses. They start the app from nothing (its wallet, settings and material deleted on that emulator).
+
 `ProofServerTests` holds the requests to a stand-in proof server to the web wallet's, body by body
-(`proof-server-requests.mjs` makes them with the web wallet's ledger package); `ProofServerLiveTests` proves the test
+(`proof-server-requests.mjs` makes them with the web wallet's ledger package), and `ProofServerDappTests` a dApp
+circuit's `/check` and `/prove` with the example dApp counter's bodies; `ProofServerLiveTests` proves the test
 transactions at a real proof server when `UMBRA_PROOF_SERVER` names one, and `verify-proved.mjs` and the Rust
 library's `tests/prove_server.rs` verify what it proved. The spec's SC-005, one shielded transfer from the library on
 the Mac's JVM, runs in two steps: `scripts/sc005.sh`, without the words, compiles the program (Gradle with no daemon)
 and writes the JVM's arguments to `wallet/build/sc005.args`; then that JVM alone runs it, with the words in its
 environment, under the variable its `--env` names. Without `--submit` it stops before the submission, every connection
 to the node refusing a submission's method; `--submit` with a `--record` file that does not exist yet submits once.
+
+Spec 00104's SC-005, the example dApp's counter deployed and called on Preprod through the app on the emulator, runs
+with `scripts/dapp-preprod-run.sh send <variable>`, the test wallet's words in that variable of its environment. It
+builds the app from clean with the local Preprod UmbraDB and the Preprod node as its defaults, starts the emulator with
+its data wiped (no other device may be connected; every `adb` command goes to it), and types the words into Restore
+wallet through `adb` (`scripts/type-words.sh`, from its standard input: never a command line on the Mac, a file or a
+log, and on the emulator the argument of `input text` while it types; neither script runs under `bash -x`). It then runs `DappUITests#testExampleDappOnPreprod`, which checks the app's server and
+node before any sheet and each sheet's lines before it approves it, and on any ending clears the app's data, uninstalls
+it and wipes the emulator again, each step checked. `rehearse` runs the same steps with another wallet's words against
+the stand-in node, which refuses every submission.
 
 ## Known issues
 
@@ -293,6 +353,16 @@ to the node refusing a submission's method; `--submit` with a `--record` file th
   before a private read; a coin is taken in before its path's root check; a process ended between two of a sync's
   writes can leave a spent coin unspent after the restart; Cancel pressed while a transfer waits for the wallet's turn
   does not stop its submission.
+- **No cross-origin isolation in the WebView**: Android's WebView gives a page neither `crossOriginIsolated` nor
+  `SharedArrayBuffer`, even when it is served with the headers that isolate it in a browser. A dApp that needs threads
+  sharing memory in its page is not expected to work in the app; the example dApp needs neither.
+- **A dApp page's WebSocket connections** are not seen by `shouldInterceptRequest`: a plain `ws://` connection to an
+  address that is not local is not refused, where a page or a resource over plain `http` is.
+- **A redirect of a dApp page's resource** is not seen by `shouldInterceptRequest` either: a resource asked of a local
+  address over plain `http` that redirects to plain `http` at an address that is not local is loaded from there.
+- **A dApp's key material crosses the bridge as text**: a 32 MiB prover key as base64 inside JSON (about 43 MiB, 542 ms
+  on the emulator), held a few times over in the app's memory while it is read. An `ArrayBuffer` message crossed the
+  same 32 MiB in 26 to 44 ms on the emulator.
 
 ## Related repositories
 

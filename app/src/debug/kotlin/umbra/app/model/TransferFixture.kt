@@ -37,6 +37,7 @@ import umbra.client.Profile
 import umbra.client.SyncModule
 import umbra.client.manifestFormat
 import umbra.wallet.CostTotals
+import umbra.wallet.DraftedDappBalance
 import umbra.wallet.DraftedTransfer
 import umbra.wallet.DraftedUnshieldedTransfer
 import umbra.wallet.DustChain
@@ -366,4 +367,9 @@ class TransferFixtureWallet(server: String, options: WalletOptions, storage: Sto
         wallet.markSent(hash, positions = positions, outputs = outputs, chain = chain)
 
     override fun record(transfer: SentTransfer) = wallet.record(transfer)
+
+    override fun draftDappBalance(transaction: ByteArray, now: ULong): DraftedDappBalance =
+        umbra.wallet.draftDappBalance(
+            keys = wallet.keys, dust = wallet.dust, network = wallet.network, parameters = parameters, transaction = transaction, now = now,
+        )
 }

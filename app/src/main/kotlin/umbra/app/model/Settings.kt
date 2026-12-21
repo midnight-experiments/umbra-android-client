@@ -1,7 +1,8 @@
 // The app's settings, kept as the iOS app keeps them in its user defaults: Config's configuration as one JSON value
-// (`umbra-wallet-config`), the prover's threads (`umbra-prover-threads`) and the last proof made on this device
-// (`umbra-prover-last-proof`). On the device they are one SharedPreferences file of the app's, which no backup takes
-// (the app allows none); the JVM tests use a store in memory. Nothing in them is secret.
+// (`umbra-wallet-config`), the prover's threads (`umbra-prover-threads`), the last proof made on this device
+// (`umbra-prover-last-proof`) and the dApp addresses Config lists (`umbra-dapps`, a JSON array of texts). On the device
+// they are one SharedPreferences file of the app's, which no backup takes (the app allows none); the JVM tests use a
+// store in memory. Nothing in them is secret.
 //
 // Android's stand-in for the iOS app's `UserDefaults.standard`.
 

@@ -90,6 +90,11 @@ data class DustView(
     val chains: List<ChainView>,
     /** Specks, decimal: the chains' values at `at`. */
     val balance: String,
+    /**
+     * Specks, decimal: what the chains whose NIGHT is unspent can hold at most (NIGHT × the Dust ratio), as the web
+     * wallet's view gives it to a dApp's `getDustBalance`.
+     */
+    val cap: String = "0",
     /** The time the chains are valued at, as `toISOString` writes it. */
     val at: String,
     val pending: Long,

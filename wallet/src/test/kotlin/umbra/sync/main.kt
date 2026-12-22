@@ -470,7 +470,7 @@ fun drafts(wallet: Wallet, options: Options, to: String, now: ULong, path: Strin
             fields.add("error" to JSONValue.`null`)
             text.append(
                 "  ${type.take(8)}… $amount: ${inputs.coins.size} coin(s), change ${drafted.review.change ?: "none"}, fee ${drafted.review.fee} " +
-                    "in ${drafted.review.feeRounds} rounds from chain ${drafted.review.feeChain}; unproved transaction $size bytes (not kept)\n",
+                    "in ${drafted.review.feeRounds} passes from chains ${drafted.review.feeChains.joinToString { "${it.chain}" }}; unproved transaction $size bytes (not kept)\n",
             )
         } catch (e: Exception) {
             fields.add("error" to JSONValue.string(messageOf(e)))

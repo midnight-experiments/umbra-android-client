@@ -11,8 +11,8 @@ approvals:
 - `connect` and each transaction ask for the user's approval, in the app, one at a time, naming the page's origin; a
   refusal answers `Rejected`;
 - `makeTransfer` and `balanceUnsealedTransaction` hand a transaction back unsubmitted, its fee paid in Dust from the
-  wallet and proved where Config's Prover says; the coins or the Dust chain it spends are held until a sync sees them
-  spent or the chain stops taking it;
+  wallet and proved where Config's Prover says (nothing to prove when the Dust the transaction carries pays the whole
+  fee); the coins or the Dust chains it spends are held until a sync sees them spent or the chain stops taking it;
 - `submitTransaction` sends bytes this connection was handed without a second approval, and asks before any other;
 - a dApp's circuits are checked and proved from the page's own key material, never the wallet's own circuits, within
   2^15 rows, ZKIR 4 MiB, prover key 32 MiB, verifier key 1 MiB, proof input 16 MiB, 64 MiB of key material per page

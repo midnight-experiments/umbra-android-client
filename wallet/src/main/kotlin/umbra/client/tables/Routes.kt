@@ -111,14 +111,15 @@ data class ContentRange(
 }
 
 /**
- * The opaque tag of a strong `ETag` header, without its quotes; null for no header or a weak tag (`W/"…"`), which a
- * file's `etag` never is.
+ * The opaque tag of a strong `ETag` header, without its quotes; null for no header, a weak tag (`W/"…"`), which a
+ * file's `etag` never is, or a value that is not one tag (a quote inside: `"a", "b"`; spec 00105, C1).
  */
 fun entityTag(header: String?): String? {
     if (header == null) return null
     val value = trimmingWhitespaces(header)
     if (value.length < 2 || !value.startsWith("\"") || !value.endsWith("\"")) return null
-    return value.substring(1, value.length - 1)
+    val tag = value.substring(1, value.length - 1)
+    return if (tag.contains('"')) null else tag
 }
 
 /** The inputs of the query and masks routes, checked as the server's schema checks them. */

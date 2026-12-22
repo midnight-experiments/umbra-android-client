@@ -3,7 +3,7 @@
 // a cancellation while proving (the result discarded, the next request proved) and while waiting (never proved); one
 // request at a time, in order; the refusal when the system reports too little room, and no refusal when it reports none;
 // the background time asked for and given back once a proof, and not again when the system ended it; the transaction
-// cleared whatever the outcome; the threads.
+// cleared whatever the outcome; the threads; a Logout's forgetting of every request (spec 00105, E2).
 // Also the two test transactions (phase 1's, by their SHA-256) and the hash binding.
 // Android's own: a request's own proving function, hash and memory (spec 00099, Part 4), which the Swift does not test.
 //
@@ -12,6 +12,9 @@
 
 package umbra.wallet
 
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -244,6 +247,48 @@ class ProverTests {
         assertEquals(ProvingState.done, b.state)
         assertArrayEquals(byteArrayOf(4, 3, 2, 1), b.proved)
         assertEquals(2, calls.all.size)
+    }
+
+    /**
+     * A Logout forgets every request (spec 00105, E2): the ended one and its proved bytes, the waiting one never proved,
+     * the one proving dropped when its proof ends, its result discarded, and its late end adds nothing.
+     */
+    @Test
+    fun testForgetDropsEveryRequestAndALateEndAddsNothing(): Unit = runBlocking {
+        val gate = Semaphore(0)
+        val calls = SystemLog()
+        val states = StateLog()
+        val prover = Prover(neededMemory = needed, prove = stand(gate, calls = calls), hash = { "h" }, system = system(), onChange = { states.add(it) })
+        gate.release()
+        val done = awaited(prover.ended(prover.submit(HeldTransaction(), label = "ended").id))
+        assertEquals(ProvingState.done, done.state)
+        val proving = prover.submit(HeldTransaction(), label = "proving")
+        fulfillment(states.expect(proving.id, ProvingState.proving))
+        val second = HeldTransaction()
+        val waiting = prover.submit(second, label = "waiting")
+        // Waiting for the proof under way since before the Logout, as a Send sheet does (started here, so its wait is
+        // registered before the Logout).
+        val late = async(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) { prover.ended(proving.id) }
+        prover.forget()
+        assertNull(prover.request(done.id))
+        assertNull(prover.request(proving.id))
+        assertNull(prover.request(waiting.id))
+        assertFalse("the waiting one cleared at once", second.held)
+        val cancelled = within(5.0) { prover.ended(waiting.id) }
+        assertNull("forgotten", cancelled.getOrThrow())
+        // The proof under way ends: discarded, told to whoever waited as cancelled, and not held again.
+        gate.release()
+        val lateEnd = awaited(within(5.0) { late.await() }.getOrThrow())
+        assertEquals(ProvingState.cancelled, lateEnd.state)
+        assertNull(lateEnd.proved)
+        assertNull(lateEnd.hash)
+        assertNull(prover.request(proving.id))
+        assertEquals("the waiting one was never proved", 2, calls.all.size)
+        // The prover goes on: a new request is proved.
+        gate.release()
+        val nextID = prover.submit(HeldTransaction(), label = "next").id
+        val next = awaited(within(5.0) { prover.ended(nextID) }.getOrThrow())
+        assertEquals(ProvingState.done, next.state)
     }
 
     @Test

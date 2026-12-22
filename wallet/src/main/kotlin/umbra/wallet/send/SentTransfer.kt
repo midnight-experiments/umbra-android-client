@@ -4,17 +4,18 @@
 //
 // - **The record** (`SentTransfer`): the transaction's hash, when it was sent, its kind (`unshielded`, or absent for a
 //   shielded transfer: the records kept before unshielded transfers existed read as shielded), the token, the amount
-//   and the recipient, the fee and the Dust chain that paid it, until when the chain takes it (`goodUntil`), the node's
+//   and the recipient, the fee and the Dust chains that paid it, until when the chain takes it (`goodUntil`), the node's
 //   verdict (`submitted`, `in block`, `finalized`, `refused`, or `unknown` when the node did not say), the blocks that
 //   took it with the times from the submission, and the reason of a failure. A transaction built for a dApp and handed
 //   back to its page unsubmitted (spec 00099, Part 4) is kept too, with the page's origin (`dapp`) and the verdict
 //   `returned` until the page has the wallet submit it: a transfer the page asked for (`makeTransfer`), or the fee of
-//   the page's own transaction (kind `fee`, which spends a Dust chain and no coin). Beside the web wallet's fields it keeps
+//   the page's own transaction (kind `fee`, which spends Dust chains and no coin). Beside the web wallet's fields it keeps
 //   the coins it spends (their positions) or, for an unshielded transfer, its outputs (as the web wallet keeps them),
 //   the change, which Details shows, and what settling found (`settled`). The records are JSON at
 //   `<wallet prefix>/transfers.json` (the web wallet's `<prefix>/transfers`), so Logout, which deletes everything under
-//   `wallet/<wallet identifier>/`, deletes them with the rest.
-// - **Marking** (`markSent`): the coins, the unshielded outputs and the Dust chain a transfer spends carry its hash
+//   `wallet/<wallet identifier>/`, deletes them with the rest. A record kept when a fee took one chain (`feeChain`) is
+//   read as a list of one (spec 00105, F1).
+// - **Marking** (`markSent`): the coins, the unshielded outputs and the Dust chains a transfer spends carry its hash
 //   (`sentIn`) from the moment the node takes it (its first status), so they are not offered again; a refusal or a
 //   drop takes the mark off. The marks are saved with what they mark, so they survive a restart.
 // - **Settling** (`settleSent`): a coin or an output a transfer marked is unmarked once it is seen spent (it then shows
@@ -29,13 +30,17 @@
 
 package umbra.wallet
 
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.KeepGeneratedSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonTransformingSerializer
 import umbra.client.JSONNumber
 import umbra.client.JSONValue
 
@@ -73,7 +78,9 @@ enum class SentStatus(val rawValue: String) {
 data class SentBlock(val hash: String, val height: Long)
 
 /** A transfer this wallet sent, in public values: kept with the wallet's data. Swift's `var`s: change one with `copy(…)`. */
-@Serializable
+@OptIn(ExperimentalSerializationApi::class)
+@KeepGeneratedSerializer
+@Serializable(with = SentTransferSerializer::class)
 data class SentTransfer(
     /** The transaction's hash (`transactionHash`), hex. */
     val hash: String,
@@ -92,8 +99,11 @@ data class SentTransfer(
     val to: String,
     /** Specks, decimal. */
     val fee: String,
-    /** The Dust chain that paid the fee, by its generation index. */
-    val feeChain: Long?,
+    /**
+     * The Dust chains that paid the fee, by generation index, in the order the draft took them. A record stored when a
+     * fee took one chain (`feeChain`) reads as a list of one (`SentTransferSerializer`).
+     */
+    val feeChains: List<Long>?,
     /**
      * Until when the chain takes it (its Dust spend's limit, and for an unshielded transfer its intent's time to live
      * if that is earlier): after that, the coins and outputs it did not spend are free again.
@@ -128,7 +138,7 @@ data class SentTransfer(
     /** Whether it spends unshielded outputs: its token is an unshielded token. */
     val isUnshielded: Boolean get() = kind == "unshielded"
 
-    /** Whether it is the fee of a dApp's transaction: it spends a Dust chain alone. */
+    /** Whether it is the fee of a dApp's transaction: it spends Dust chains alone. */
     val isFee: Boolean get() = kind == "fee"
 
     /** As the web wallet's view writes a record: its keys in the order the record is built, absent fields left out. */
@@ -142,7 +152,7 @@ data class SentTransfer(
             m.add("amount" to JSONValue.string(amount))
             m.add("to" to JSONValue.string(to))
             m.add("fee" to JSONValue.string(fee))
-            feeChain?.let { m.add("feeChain" to JSONValue.number(JSONNumber(it))) }
+            feeChains?.let { c -> m.add("feeChains" to JSONValue.array(c.map { JSONValue.number(JSONNumber(it)) })) }
             m.add("goodUntil" to JSONValue.string(goodUntil))
             m.add("status" to JSONValue.string(status.rawValue))
             inBlock?.let { m.add("inBlock" to block(it)) }
@@ -157,6 +167,19 @@ data class SentTransfer(
             dapp?.let { m.add("dapp" to JSONValue.string(it)) }
             return JSONValue.`object`(m.toList())
         }
+}
+
+/**
+ * A record as stored: its fee's chains in `feeChains`, or, kept when a fee took one chain, that one in `feeChain`, read
+ * as a list of one (Swift's `init(from:)`). Written as the generated serializer writes it.
+ */
+@OptIn(ExperimentalSerializationApi::class)
+internal object SentTransferSerializer : JsonTransformingSerializer<SentTransfer>(SentTransfer.generatedSerializer()) {
+    override fun transformDeserialize(element: JsonElement): JsonElement {
+        if (element !is JsonObject || element.containsKey("feeChains")) return element
+        val one = element["feeChain"] ?: return element
+        return JsonObject(element - "feeChain" + ("feeChains" to if (one is JsonNull) one else JsonArray(listOf(one))))
+    }
 }
 
 /**
@@ -186,19 +209,20 @@ private fun sortedKeys(element: JsonElement): JsonElement = when (element) {
 }
 
 /**
- * Keeps `transfer`: a new record is added at the end, one with the same hash replaced. Written at once. Android's own:
- * the record is kept from before the submission, so a read can settle it (`settled`) while the submission still waits
- * for its finality; the submission's later copy, which has no `settled`, keeps what the stored record found.
+ * Keeps `transfer`: a new record is added at the end, one with the same hash replaced, keeping what `settleSent` found
+ * for it (a record is kept before its submission ends, while a sync may settle it). Written at once; when the write
+ * fails, the records in memory stay as they were.
  */
 fun Wallet.record(transfer: SentTransfer) {
     val i = transfers.indexOfFirst { it.hash == transfer.hash }
     val kept = if (i >= 0 && transfer.settled == null) transfer.copy(settled = transfers[i].settled) else transfer
-    transfers = if (i >= 0) transfers.toMutableList().also { it[i] = kept }.toList() else transfers + kept
-    saveTransfers()
+    val next = if (i >= 0) transfers.toMutableList().also { it[i] = kept }.toList() else transfers + kept
+    saveTransfers(next)
+    transfers = next
 }
 
-internal fun Wallet.saveTransfers() {
-    val element = sortedKeys(transfersJson.encodeToJsonElement(ListSerializer(SentTransfer.serializer()), transfers))
+internal fun Wallet.saveTransfers(records: List<SentTransfer> = transfers) {
+    val element = sortedKeys(transfersJson.encodeToJsonElement(ListSerializer(SentTransfer.serializer()), records))
     shielded.storage.write(transfersKey(storagePrefix), transfersJson.encodeToString(JsonElement.serializer(), element).encodeToByteArray())
 }
 
@@ -214,12 +238,12 @@ fun Wallet.saveHalves() {
 }
 
 /**
- * Marks the coins at `positions`, the unshielded outputs named in `outputs` ("intent hash/output number") and the
- * Dust chain `chain` as spent by the transfer `hash`, or, with `hash` null, takes the marks off them: the web wallet's
- * `mark` in `submitSend`. Both halves are saved, and the unshielded rows when the transfer spends some
- * (`unshieldedChanged`).
+ * Marks the coins at `positions`, the unshielded outputs named in `outputs` ("intent hash/output number") and each Dust
+ * chain in `chains` (by generation index) as spent by the transfer `hash`, or, with `hash` null, takes the marks off
+ * them: the web wallet's `mark` in `submitSend`. Both halves are saved, and the unshielded rows when the transfer spends
+ * some (`unshieldedChanged`). The marks are made in memory first, and stay there when a save fails.
  */
-fun Wallet.markSent(hash: String?, positions: List<Long>, outputs: List<String> = emptyList(), chain: Long?) {
+fun Wallet.markSent(hash: String?, positions: List<Long>, outputs: List<String> = emptyList(), chains: List<Long>) {
     val s = shielded
     s.state = s.state.copy(coins = s.state.coins.map { if (positions.contains(it.position)) it.copy(sentIn = hash) else it })
     val half = unshielded
@@ -227,8 +251,8 @@ fun Wallet.markSent(hash: String?, positions: List<Long>, outputs: List<String> 
         half.state = half.state.copy(outputs = half.state.outputs.map { if (outputs.contains(it.row.key)) it.copy(sentIn = hash) else it })
     }
     val d = dust
-    if (d != null && chain != null) {
-        d.state = d.state.copy(chains = d.state.chains.map { if (it.index == chain) it.copy(sentIn = hash) else it })
+    if (d != null) {
+        d.state = d.state.copy(chains = d.state.chains.map { if (chains.contains(it.index)) it.copy(sentIn = hash) else it })
     }
     s.save()
     d?.save()
@@ -237,7 +261,7 @@ fun Wallet.markSent(hash: String?, positions: List<Long>, outputs: List<String> 
 
 /**
  * A coin or an output a transfer marked is unmarked once it is seen spent; once the chain can no longer take the
- * transfer (`now` past its `goodUntil`, milliseconds since 1970), every coin, output and chain it marked is
+ * transfer (`now` past its `goodUntil`, milliseconds since 1970), every coin, output and Dust chain it marked is
  * unmarked. The web wallet's `#settleSent`; the records say what was found (`settled`). `scope`: the coins and the
  * chains, after a sync; the unshielded outputs, after a read of their routes or a frame of their topic (the coins
  * and the chains are a sync's, which may be running: this scope neither reads nor writes them). A sync settles before

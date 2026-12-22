@@ -13,11 +13,17 @@
 //   UMBRA_PROVED_OUT the proved bytes are written there (`jvm-<kind>.proved.bin`) for a verifier outside this package.
 //   The test transactions are made-up keys' (public).
 //
+// - `MaterialStoreTwoDownloadsTests`, against a source that holds its answers until two requests arrive: two downloads
+//   of one file at once through one store, each under a temporary name of its own.
+//
 // The folders are made under the temporary folder and deleted at the end.
 // Ported from the iOS wallet's `Tests/UmbraWalletTests/MaterialStoreTests.swift`.
 
 package umbra.wallet
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -26,12 +32,14 @@ import okhttp3.mockwebserver.RecordedRequest
 import okhttp3.mockwebserver.SocketPolicy
 import okio.Buffer
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Assume.assumeTrue
 import org.junit.Test
+import uniffi.ps_client.ExpectedMaterialFile
 import uniffi.ps_client.prove
 import java.io.Closeable
 import java.io.File
@@ -39,6 +47,8 @@ import java.net.InetAddress
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -88,6 +98,72 @@ class MaterialStoreTests {
                 } catch (e: Exception) {
                     assertTrue("$e", Prover.reason(e).startsWith("the proving material's source is not an http or https address"))
                 }
+            }
+        } finally {
+            folder.deleteRecursively()
+        }
+    }
+}
+
+/**
+ * A source on 127.0.0.1 (a MockWebServer) whose answers are held until two requests have arrived, then both answered
+ * `200` with `bytes`. `together`: every request was held until the second arrived (false once a wait timed out).
+ */
+class HeldSource(private val bytes: ByteArray) : Closeable {
+    private val server = MockWebServer()
+    private val arrived = CountDownLatch(2)
+
+    @Volatile
+    var together = true
+        private set
+
+    init {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                arrived.countDown()
+                if (!arrived.await(20, TimeUnit.SECONDS)) together = false
+                return MockResponse().setResponseCode(200).setBody(Buffer().write(bytes))
+            }
+        }
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+    }
+
+    val address: String get() = server.url("/").toString()
+
+    override fun close() {
+        server.shutdown()
+    }
+}
+
+class MaterialStoreTwoDownloadsTests {
+    /**
+     * Two downloads of a missing file at once through one store, the source holding the first answer until the second
+     * request arrives: each writes a temporary file of its own name, both end with the file's hash in place, and nothing
+     * is left under a temporary name (spec 00105, C4).
+     */
+    @Test
+    fun testTwoDownloadsAtOnceEachWriteATemporaryFileOfTheirOwn(): Unit = runBlocking(Dispatchers.Default) {
+        val folder = temporaryFolder("material-twice")
+        val bytes = ByteArray(8 shl 20) { (it * 31 + (it shr 9)).toByte() }
+        try {
+            HeldSource(bytes).use { source ->
+                val name = "zswap/10/test.prover"
+                val store = MaterialStore(
+                    folder,
+                    files = listOf(ExpectedMaterialFile(name = name, sha256 = hexOfSha256(bytes), size = bytes.size.toULong(), what = "a test file")),
+                )
+                val (a, b) = coroutineScope {
+                    val first = async { store.download(from = source.address) }
+                    val second = async { store.download(from = source.address) }
+                    Pair(first.await(), second.await())
+                }
+                assertTrue("both requests held until the second arrived", source.together)
+                assertEquals(listOf(name), a)
+                assertEquals(listOf(name), b)
+                assertTrue(store.complete)
+                assertArrayEquals(bytes, File(folder, name).readBytes())
+                val left = folder.walk().map { it.name }.toList()
+                assertFalse(left.joinToString(", "), left.any { it.endsWith(".download") })
             }
         } finally {
             folder.deleteRecursively()

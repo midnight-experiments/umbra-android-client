@@ -12,13 +12,15 @@
 // phase under way, then the balances; or, when that sync failed, its reason and Try again.
 //
 // Restore's words are held by the screen alone (`remember`: never saved with the activity's state), and Paste clears
-// the clipboard it read them from. While the field holds words, and while a new wallet's words show, the window's
-// secure flag is set (`SecureWhile`).
+// the clipboard it read them from, as a paste from the field's own menu, Ctrl+V or a keyboard's paste does; Copy and
+// Cut in the field copy the words as a secret (spec 00105, E1). While the field holds words, and while a new wallet's
+// words show, the window's secure flag is set (`SecureWhile`).
 //
 // Ported from the iOS wallet's App/UmbraWalletApp/Views/WalletScreen.swift.
 
 package umbra.app
 
+import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -46,6 +48,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -57,6 +60,9 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.ClipboardManager
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
@@ -70,6 +76,7 @@ import androidx.compose.ui.text.LinkInteractionListener
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -380,12 +387,57 @@ private fun eyeRoom(): Dp = bodyScaled(38.dp)
 private fun bodyScaled(size: Dp): Dp = size * (with(LocalDensity.current) { Fonts.body.fontSize.toDp() } / 17.dp)
 
 /**
+ * The words fields' clipboard (spec 00105, E1): a paste from the field's own menu or Ctrl+V takes the text off the
+ * clipboard, as Restore's Paste button does (`Clipboard.take`); Copy and Cut in the shown field copy the selected words
+ * as the app copies a secret (`Clipboard.copy`: marked sensitive, cleared after two minutes). Whether there is text to
+ * paste is asked of the clipboard without reading it, for the menu. The fields reach the clipboard through these three
+ * alone (Compose 1.7's text field with a value); a keyboard's own paste does not, and `wordsField` takes it.
+ */
+private class WordsClipboard(private val context: Context, private val base: ClipboardManager) : ClipboardManager {
+    override fun getText(): AnnotatedString? = Clipboard.take(context)?.let { AnnotatedString(it) }
+
+    override fun setText(annotatedString: AnnotatedString) {
+        Clipboard.copy(context, annotatedString.text, secret = true)
+    }
+
+    override fun hasText(): Boolean = base.hasText()
+}
+
+/**
  * The words, hidden or shown, one value for both: a password field while hidden (one line of dots, nothing to copy,
  * nothing read out by TalkBack), a field of several lines while shown, as high as its lines up to the cap. Neither
- * capitalises, corrects or suggests a word: both take the keyboard of a password, which learns nothing typed.
+ * capitalises, corrects or suggests a word: both take the keyboard of a password, which learns nothing typed. A paste in
+ * either takes the words off the clipboard, and Copy and Cut in the shown one copy them as a secret (`WordsClipboard`).
  */
 @Composable
 private fun wordsField(secret: String, onSecret: (String) -> Unit, hidden: Boolean, field: FocusRequester, enabled: Boolean) {
+    val context = LocalContext.current
+    val base = LocalClipboardManager.current
+    val clipboard = remember(context, base) { WordsClipboard(context, base) }
+    // A keyboard's paste (its clipboard key or suggestion) hands the field the clipboard's text as typed text, past the
+    // clipboard above: text of more than one character put in at once that is the clipboard's is taken off it. A
+    // password's keyboard suggests no word, so such text is a paste.
+    val onChange: (String) -> Unit = { new ->
+        val added = inserted(old = secret, new = new)
+        if (added.length > 1) Clipboard.takeIfHolding(context, added)
+        onSecret(new)
+    }
+    CompositionLocalProvider(LocalClipboardManager provides clipboard) {
+        wordsFieldInput(secret, onChange, hidden, field, enabled)
+    }
+}
+
+/** The text `new` puts in place of a part of `old`: what lies between their common start and their common end. */
+private fun inserted(old: String, new: String): String {
+    var start = 0
+    while (start < old.length && start < new.length && old[start] == new[start]) start += 1
+    var end = 0
+    while (end < old.length - start && end < new.length - start && old[old.length - 1 - end] == new[new.length - 1 - end]) end += 1
+    return new.substring(start, new.length - end)
+}
+
+@Composable
+private fun wordsFieldInput(secret: String, onSecret: (String) -> Unit, hidden: Boolean, field: FocusRequester, enabled: Boolean) {
     // Each line as high as the next, the first and the last too: the field is the editor's room and its lines.
     val style = TextStyle(
         fontSize = 17.sp,

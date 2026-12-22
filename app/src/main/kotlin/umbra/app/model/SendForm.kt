@@ -43,11 +43,11 @@ fun choiceToken(value: String): Token {
 }
 
 /**
- * The coins of `type` a transfer can spend now: unspent, not in a transfer already sent, with a path to the root of the
- * last sync.
+ * The coins of `type` a transfer can spend: unspent, and not in a transfer already sent. A coin whose path waits for a
+ * sync is among them: the transfer syncs the coins it chooses before its draft (step Paths, Decision 8 of spec 00105).
  */
 fun spendableCoins(view: WalletView, type: String): List<CoinView> =
-    view.coins.filter { it.type == type && !it.spent && it.sentIn == null && it.pathHeight != null && it.pathHeight == view.shieldedHeight }
+    view.coins.filter { it.type == type && !it.spent && it.sentIn == null }
 
 /** The outputs of `type` an unshielded transfer can spend now: unspent, and not in a transfer already sent. */
 fun spendableOutputs(view: WalletView, type: String): List<UnshieldedOutputView> =
@@ -149,7 +149,7 @@ fun reviewSendForm(view: WalletView, type: String, address: String, amountText: 
     val available = sumValues(coins)
     if (compareDecimal(amount, available) > 0) {
         val balance = view.balances.firstOrNull { it.type == chosen }?.value ?: "0"
-        val rest = if (compareDecimal(available, balance) < 0) " (the rest waits for a sync)" else ""
+        val rest = if (compareDecimal(available, balance) < 0) " (the rest is in a transfer sent and not seen yet)" else ""
         return Result.failure(SendProblem("The wallet can send ${units(available, t.decimals)} ${t.symbol} now$rest."))
     }
     // No proof server is asked for (the web wallet's form asks for one here): the proofs are made on this device.

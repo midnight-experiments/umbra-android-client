@@ -19,7 +19,8 @@
 // Its coins are made up, so it cannot build a transfer: the Send sheet's review works, and Send now says why it goes no
 // further. The UI tests of sending use the transfer fixture (`TransferFixture.kt`), whose chain is made up too but
 // whole. Its sync takes 0.3 s, or the seconds `-UmbraUITestFixtureSyncSeconds <s>` gives, so a test can see the sync
-// that opening Send starts and the review waiting for it.
+// that opening Send starts and the review waiting for it. `-UmbraUITestFixtureEth <base units>` makes its twETH coin
+// read and spendable, holding that many base units, for the review of an amount with 18 decimals.
 //
 // Ported from the iOS wallet's App/UmbraWalletApp/Model/FixtureWallet.swift.
 
@@ -33,6 +34,8 @@ import umbra.wallet.ChainView
 import umbra.wallet.CoinView
 import umbra.wallet.ConnectorError
 import umbra.wallet.ConnectorErrorCode
+import umbra.wallet.NightRowsRead
+import umbra.wallet.UnshieldedRow
 import umbra.wallet.CostTotals
 import umbra.wallet.DraftedDappBalance
 import umbra.wallet.DraftedTransfer
@@ -61,6 +64,7 @@ import umbra.wallet.UnshieldedRead
 import umbra.wallet.UnshieldedReadView
 import umbra.wallet.UnshieldedTopicState
 import umbra.wallet.UnshieldedView
+import umbra.wallet.Unsynced
 import umbra.wallet.WalletAddressesView
 import umbra.wallet.WalletError
 import umbra.wallet.WalletOptions
@@ -114,6 +118,9 @@ class FixtureWallet(private val server: String, private val options: WalletOptio
      */
     private val unshieldedCase: String = LaunchArguments.value("-UmbraUITestFixtureUnshielded") ?: ""
 
+    /** The twETH coin's base units when it is read and spendable (`-UmbraUITestFixtureEth <base units>`). */
+    private val ethUnits: String? = LaunchArguments.value("-UmbraUITestFixtureEth")
+
     init {
         val keys = keysFromSecret(mnemonic)
         try {
@@ -139,8 +146,8 @@ class FixtureWallet(private val server: String, private val options: WalletOptio
                 coin(70_001, usdc, "12500000"),
                 coin(70_010, usdc, "750000"),
                 coin(70_020, pss, "100000000"),
-                // Its group is not read yet: it is not spendable until a sync reads it.
-                coin(70_030, eth, "10000000000000000", pathHeight = null),
+                // Its group is not read yet: a transfer syncs it before its draft, step Paths (unless a test reads it).
+                ethUnits?.let { coin(70_030, eth, it) } ?: coin(70_030, eth, "10000000000000000", pathHeight = null),
             )
         }
 
@@ -386,6 +393,11 @@ class FixtureWallet(private val server: String, private val options: WalletOptio
 
     override val hasParameters: Boolean get() = true
 
+    /** Nothing is read: the fixture's coins and Dust count as synced. */
+    override fun notSynced(request: TransferRequest?): List<Unsynced> = emptyList()
+
+    override suspend fun syncFor(request: TransferRequest?, after: Int): Int = after
+
     override fun transferNow(): Long = currentMilliseconds()
 
     override fun draft(request: TransferRequest, now: ULong): DraftedTransfer =
@@ -394,10 +406,23 @@ class FixtureWallet(private val server: String, private val options: WalletOptio
     override fun draftUnshielded(request: TransferRequest, now: ULong): DraftedUnshieldedTransfer =
         throw WalletError("this fixture wallet's outputs and Dust are made up: it cannot build a transfer")
 
-    override fun markSent(hash: String?, positions: List<Long>, outputs: List<String>, chain: Long?) {}
+    override fun markSent(hash: String?, positions: List<Long>, outputs: List<String>, chains: List<Long>) {}
 
     override fun record(transfer: SentTransfer) {}
 
     override fun draftDappBalance(transaction: ByteArray, now: ULong): DraftedDappBalance =
         throw ConnectorError(ConnectorErrorCode.insufficientFunds, "this fixture wallet's Dust is made up: it cannot pay a fee")
+
+    /** Nothing waits for a sync here: the draft. */
+    override fun draftDappBalanceBeforeSync(transaction: ByteArray, now: ULong): DraftedDappBalance? = draftDappBalance(transaction, now = now)
+
+    /** Its rows are made up: nothing to read. */
+    override suspend fun readNightRows(
+        transaction: ByteArray,
+        now: ULong,
+        since: List<UnshieldedRow>?,
+        catchUp: Boolean,
+        hold: suspend (read: suspend () -> Unit) -> Boolean,
+    ): NightRowsRead =
+        NightRowsRead(changed = false, refusal = null, rows = since ?: emptyList())
 }

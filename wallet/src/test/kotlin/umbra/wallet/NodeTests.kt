@@ -6,7 +6,9 @@
 //   to the web wallet's; the verdicts, the SCALE compact integers and the refusals in its words
 //   (`fixtures/node-web-wallet.json`, written by `scripts/node-web-wallet.mts fixture`); and the connection over a
 //   socket stood in for in the test: answers in any order, a refusal, notifications before their subscription's
-//   answer, a socket that closes, one that never opens, a submission followed through each of its endings.
+//   answer, a socket that closes, one that never opens, a submission followed through each of its endings; its end as
+//   spec 00105 sets it (D1 to D4): the deadline from the first status, a late header or lookup counted only for the block
+//   that holds it, the notifications in order, the handlers let go at the end, a failed lookup that is no refusal.
 // - `NodeLiveTests`, when `UMBRA_STAND_IN_NODE` names a stand-in node (the iOS wallet's `scripts/compare-node.sh` starts
 //   one): the same calls as the web wallet's `scripts/node-web-wallet.mts live` made, over OkHttp's WebSocket, each
 //   result equal to the web wallet's; with `UMBRA_PREPROD_NODE` and `UMBRA_ROOT_SERVER`, reads of the public node only
@@ -20,21 +22,27 @@ package umbra.wallet
 import java.io.File
 import java.io.FileNotFoundException
 import java.util.Collections
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.thread
 import kotlin.concurrent.withLock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -89,6 +97,19 @@ private class StandInSocket(opens: Boolean = true, closesAtOnce: Boolean = false
 
     @Volatile
     var respond: (StandInSocket, JSONValue) -> Unit = { _, _ -> }
+
+    /** Whether the connection's reader has taken every event sent so far. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val idle: Boolean get() = channel.isEmpty
+
+    /** Waits up to 2 s until the reader has taken every event sent, then 50 ms for it to hand the last one on. */
+    fun waitTaken() {
+        for (i in 0 until 400) {
+            if (idle) break
+            Thread.sleep(5)
+        }
+        Thread.sleep(50)
+    }
 
     init {
         if (opens) channel.trySend(TopicSocketEvent.opened)
@@ -414,7 +435,353 @@ class NodeTests {
         val (_, usurped, _) = run(listOf(str("ready"), obj("usurped" to str(block(7)))))
         assertEquals("the node reports the transaction as usurped", usurped)
     }
+
+    // The end of a submission (spec 00105, D1 to D4).
+
+    private fun block(n: Int): String = "0x" + n.toString(16).padStart(2, '0').repeat(32)
+
+    private fun headerOf(height: Int): JSONValue = obj("number" to str("0x" + height.toString(16)))
+
+    private fun headerError(request: JSONValue, message: String): JSONValue =
+        obj("jsonrpc" to str("2.0"), "id" to request["id"]!!, "error" to obj("code" to num(-32000), "message" to str(message)))
+
+    /**
+     * A stand-in node for a submission: its metadata; a block's header answered with the height its hash names, or as
+     * `header` says (it gets the block's height and the request, and answers through the socket, or later, or never);
+     * `steps` notified after the subscription's answer, 30 ms apart.
+     */
+    private fun submissionSocket(steps: List<JSONValue>, header: ((Int, JSONValue, StandInSocket) -> Unit)? = null): StandInSocket {
+        val metadata = "0x" + Bytes.hex(fixtureBytes("preprod-metadata.bin"))
+        val socket = StandInSocket()
+        socket.respond = { s, request ->
+            when (request["method"]!!.string!!) {
+                "state_getMetadata" -> s.answer(request, str(metadata))
+                "chain_getHeader" -> {
+                    val height = request["params"]!![0]!!.string!!.drop(2).take(2).toInt(16)
+                    if (header != null) header(height, request, s) else s.answer(request, headerOf(height))
+                }
+                "author_submitAndWatchExtrinsic" -> {
+                    s.answer(request, str("sub"))
+                    thread(isDaemon = true) {
+                        for (step in steps) {
+                            Thread.sleep(30)
+                            s.notify("sub", step)
+                        }
+                    }
+                }
+                else -> s.answer(request, JSONValue.`null`)
+            }
+        }
+        return socket
+    }
+
+    /**
+     * Follows a submission over `socket` with `finality` seconds for a block and for finality, given `limit` seconds to
+     * end: its end (a submission or an error), and the statuses it reported.
+     */
+    private suspend fun follow(
+        socket: StandInSocket,
+        finality: Double,
+        limit: Double = 5.0,
+        onStatus: (String) -> Unit = {},
+    ): Pair<Result<Submission>, List<String>> {
+        val transaction = fixtureBytes("transfer-proved.bin")
+        val node = NodeConnection.open("ws://stand-in", socket = { socket })
+        try {
+            val statuses = LogLines()
+            val end = within(limit) {
+                submitTransaction(node, transaction, onStatus = {
+                    statuses.add(it)
+                    onStatus(it)
+                }, finalitySeconds = finality)
+            }
+            return end to statuses.all
+        } finally {
+            node.close()
+        }
+    }
+
+    /** The error a submission ended with; fails the test when it gave a submission. */
+    private fun failure(end: Result<Submission>, what: String = ""): Throwable =
+        end.exceptionOrNull() ?: throw AssertionError("$what: a submission, ${end.getOrNull()}, where an error was expected")
+
+    /**
+     * D1: the node's first status ends the wait for an answer and starts the time a block has to come; with no block by
+     * then the submission ends, its outcome not known. A node that answers the subscription and sends no status still
+     * ends at `withNode`'s time. Android's own: the connection closing before a block ends the submission at once, before
+     * or after the first status (the iOS wallet ends it at once only before the first status, at the deadline after).
+     */
+    @Test
+    fun testASubmissionWithNoBlockEndsAtItsDeadline(): Unit = runBlocking {
+        val (ready, readyStatuses) = follow(submissionSocket(listOf(str("ready"))), finality = 0.3)
+        val readyError = failure(ready, "ready")
+        assertTrue("$readyError", readyError is SubmissionUnknown)
+        assertEquals("the node took the transaction and no block held it within 0.3 s", readyError.message)
+        assertFalse(submissionRefused(readyError))
+        assertEquals(listOf("ready"), readyStatuses)
+        // "In block" whose header the node never answers: no block known by the deadline.
+        val unanswered = submissionSocket(listOf(str("ready"), obj("inBlock" to str(block(4))))) { _, _, _ -> }
+        val (silentHeader, _) = follow(unanswered, finality = 0.3)
+        assertTrue("${silentHeader.exceptionOrNull()}", failure(silentHeader, "silent header") is SubmissionUnknown)
+        // The subscription answered and no status: `withNode`'s time ends it, as before; the deadline has not started.
+        val quiet = submissionSocket(listOf())
+        val transaction = fixtureBytes("transfer-proved.bin")
+        val silent = within(5.0) {
+            withNode("ws://stand-in", answerWithin = 1.0, socket = { quiet }) { n, answered ->
+                submitTransaction(n, transaction, onStatus = { answered() }, finalitySeconds = 0.3)
+            }
+        }
+        assertEquals("the node at ws://stand-in did not answer in 1 s", message(failure(silent, "quiet")))
+        // A first status within `withNode`'s time: the submission's own deadline ends it.
+        val taken = submissionSocket(listOf(str("ready")))
+        val deadline = within(5.0) {
+            withNode("ws://stand-in", answerWithin = 1.0, socket = { taken }) { n, answered ->
+                submitTransaction(n, transaction, onStatus = { answered() }, finalitySeconds = 0.3)
+            }
+        }
+        assertTrue("${deadline.exceptionOrNull()}", failure(deadline, "deadline") is SubmissionUnknown)
+        // The connection closing after the first status, no block yet: Android ends it at once (before the deadline of
+        // 5 s), whether a block comes not known.
+        val closing = submissionSocket(listOf(str("ready")))
+        val (closed, _) = follow(closing, finality = 5.0, limit = 2.0, onStatus = { status ->
+            if (status == "ready") {
+                thread(isDaemon = true) {
+                    Thread.sleep(100)
+                    closing.close()
+                }
+            }
+        })
+        val closedError = failure(closed, "closed after ready")
+        assertFalse("$closedError", closedError is SubmissionUnknown)
+        assertEquals("the connection to the node at ws://stand-in closed before the transaction was in a block", message(closedError))
+        // Closing before the first status: no status can come, and it ends at once.
+        val bare = submissionSocket(listOf())
+        val ended = within(5.0) {
+            val node = NodeConnection.open("ws://stand-in", socket = { bare })
+            thread(isDaemon = true) {
+                Thread.sleep(300)
+                bare.close()
+            }
+            submitTransaction(node, transaction, finalitySeconds = 30.0)
+        }
+        val endedError = failure(ended, "closed before a status")
+        assertFalse("$endedError", endedError is SubmissionUnknown)
+        assertEquals("the connection to the node at ws://stand-in closed before the transaction was in a block", message(endedError))
+    }
+
+    /**
+     * D2: a header's answer counts only while its block holds the transaction: the header of 5 answered after "in block
+     * 6" was reported leaves block 6; a retraction stops the time finality has, so a retracted block whose header answers
+     * late is no outcome, and the time finality has starts again at the next block.
+     */
+    @Test
+    fun testALateHeaderDoesNotBringBackARetractedBlock(): Unit = runBlocking {
+        val held = HeldRequests()
+        val late = AtomicInteger(-1)
+        val steps = listOf(obj("inBlock" to str(block(5))), obj("retracted" to str(block(5))), obj("inBlock" to str(block(6))))
+        val socket = submissionSocket(steps) { height, request, s -> if (height == 5) held.add(request) else s.answer(request, headerOf(height)) }
+        val (end, statuses) = follow(socket, finality = 0.5, onStatus = { status ->
+            // Block 6 reported: the header of 5 is answered now.
+            if (status == "in block 6") {
+                val asked = held.takeAsked()
+                late.set(asked.size)
+                for (r in asked) socket.answer(r, headerOf(5))
+            }
+        })
+        val submission = end.getOrElse { throw AssertionError("a submission expected", it) }
+        assertEquals("the header of 5 answered late", 1, late.get())
+        assertEquals(BlockRef(hash = block(6), height = 6), submission.inBlock)
+        assertNull(submission.finalized)
+        assertEquals(listOf("inBlock", "retracted", "inBlock", "in block 6"), statuses)
+        // Retracted with no block after it, the header of the retracted block answered after the retraction: no block.
+        val alone = HeldRequests()
+        val afterRetraction = AtomicInteger(-1)
+        val retracted = submissionSocket(listOf(obj("inBlock" to str(block(5))), obj("retracted" to str(block(5))))) { _, request, _ -> alone.add(request) }
+        val (none, noneStatuses) = follow(retracted, finality = 0.5, onStatus = { status ->
+            if (status == "retracted") {
+                val asked = alone.takeAsked()
+                afterRetraction.set(asked.size)
+                for (r in asked) retracted.answer(r, headerOf(5))
+            }
+        })
+        assertEquals("the header of 5 answered after the retraction", 1, afterRetraction.get())
+        assertTrue("${none.exceptionOrNull() ?: none.getOrNull()}", none.exceptionOrNull() is SubmissionUnknown)
+        assertEquals(listOf("inBlock", "retracted"), noneStatuses)
+        // Block 5's header answered (its time for finality started), retracted, block 6 some 0.3 s later: the submission
+        // ends the full time after block 6, not when block 5's time would have run out.
+        val again = submissionSocket(
+            listOf(obj("inBlock" to str(block(5))), obj("retracted" to str(block(5)))) + List(10) { str("ready") } +
+                listOf(obj("inBlock" to str(block(6)))),
+        )
+        val sixth = AtomicLong(0)
+        val (restarted, _) = follow(again, finality = 0.8, onStatus = { if (it == "in block 6") sixth.set(System.nanoTime()) })
+        val ended = System.nanoTime()
+        assertEquals(BlockRef(hash = block(6), height = 6), restarted.getOrElse { throw AssertionError("a submission expected", it) }.inBlock)
+        val after = (ended - sixth.get()) / 1e9
+        assertTrue("ended $after s after block 6, not the 0.8 s finality has", after >= 0.7)
+    }
+
+    /**
+     * D3: notifications that came before the subscription's answer are handed out first, and a later one waits for them:
+     * two early, a third sent while the first is being handed out, delivered 1, 2, 3.
+     */
+    @Test
+    fun testNotificationsAreDeliveredInOrder(): Unit = runBlocking {
+        val socket = StandInSocket()
+        socket.respond = { s, request ->
+            s.notify("sub", num(1))
+            s.notify("sub", num(2))
+            s.answer(request, str("sub"))
+        }
+        val node = NodeConnection.open("ws://stand-in", socket = { socket })
+        try {
+            val delivered = LogLines()
+            node.subscribe("author_submitAndWatchExtrinsic", listOf()) { result ->
+                delivered.add(result.compactText)
+                if (result.int == 1L) {
+                    // The third arrives while the first is being handed out: the reader has it before this returns.
+                    socket.notify("sub", num(3))
+                    socket.waitTaken()
+                }
+            }
+            for (i in 0 until 100) {
+                if (delivered.all.size >= 3) break
+                delay(10)
+            }
+            assertEquals(listOf("1", "2", "3"), delivered.all)
+        } finally {
+            node.close()
+        }
+    }
+
+    /**
+     * A notification that came before its subscription's answer was taken, then the connection's end: the notification
+     * is still handed out (a node's first status, then its end, can come before the subscribing call goes on; without
+     * it, a transaction the node took reads as one it never answered).
+     */
+    @Test
+    fun testANotificationBeforeTheEndIsDelivered(): Unit = runBlocking {
+        val socket = StandInSocket()
+        socket.respond = { s, request ->
+            s.answer(request, str("sub"))
+            s.notify("sub", str("ready"))
+            s.close()
+            // The reader takes all three before the subscribing call goes on.
+            s.waitTaken()
+        }
+        val node = NodeConnection.open("ws://stand-in", socket = { socket })
+        val delivered = LogLines()
+        node.subscribe("author_submitAndWatchExtrinsic", listOf()) { delivered.add(it.compactText) }
+        assertEquals(listOf("\"ready\""), delivered.all)
+        assertEquals("the connection to the node at ws://stand-in closed", message(node.ended()))
+    }
+
+    /** A subscription whose handler holds an object of its own: a weak reference to it. */
+    private suspend fun subscribeHolding(node: NodeConnection): java.lang.ref.WeakReference<Any> {
+        val held = Any()
+        node.subscribe("author_submitAndWatchExtrinsic", listOf()) { held.hashCode() }
+        return java.lang.ref.WeakReference(held)
+    }
+
+    /** Whether `ref`'s object was collected, the collector asked up to 50 times. */
+    private fun collected(ref: java.lang.ref.WeakReference<Any>): Boolean {
+        for (i in 0 until 50) {
+            System.gc()
+            if (ref.get() == null) return true
+            Thread.sleep(20)
+        }
+        return false
+    }
+
+    /**
+     * The connection's end lets its subscriptions' handlers go, and what they hold (a transfer's record, through the
+     * transfer model's status handler, which Logout forgets), while the connection itself is still held. (On the JVM a
+     * connection no one holds goes with its handlers anyway: the test holds it to the end.)
+     */
+    @Test
+    fun testAnEndedConnectionLetsItsHandlersGo(): Unit = runBlocking {
+        val socket = StandInSocket()
+        // Answered from another thread a little later: the subscription's call waits for it, as on a real connection.
+        socket.respond = { s, request ->
+            thread(isDaemon = true) {
+                Thread.sleep(50)
+                s.answer(request, str("sub"))
+            }
+        }
+        val node = NodeConnection.open("ws://stand-in", socket = { socket })
+        val gone = subscribeHolding(node)
+        // The rest runs once the frames that resumed the call have returned: until then they hold its finished
+        // continuations, and through them the handler.
+        yield()
+        System.gc()
+        assertTrue("held while the connection runs", gone.get() != null)
+        node.close()
+        node.ended()
+        assertTrue("let go at the end", collected(gone))
+        java.lang.ref.Reference.reachabilityFence(node)
+    }
+
+    /**
+     * D4: a failed lookup of the block after "in block" or "finalized" is no refusal: the outcome is not known, with the
+     * node's words; one whose words read like a refusal is taken by its type first.
+     */
+    @Test
+    fun testAFailedBlockLookupIsNoRefusal(): Unit = runBlocking {
+        for ((step, words) in listOf("inBlock" to "Too many requests", "finalized" to "the node reports the transaction as invalid")) {
+            val socket = submissionSocket(listOf(str("ready"), obj(step to str(block(3))))) { _, request, s -> s.deliver(headerError(request, words)) }
+            val (end, _) = follow(socket, finality = 5.0)
+            val error = failure(end, step)
+            assertTrue("$step: $error", error is SubmissionUnknown)
+            assertEquals(step, "the node did not give the block ${block(3)} that holds the transaction: chain_getHeader: $words", error.message)
+            assertFalse(step, submissionRefused(error))
+        }
+        // The refusals stay refusals.
+        assertTrue(submissionRefused(NodeRefusal(method = "author_submitAndWatchExtrinsic", code = 1010, message = "Invalid Transaction", data = null)))
+        assertTrue(submissionRefused(WalletError("the node reports the transaction as dropped")))
+        assertFalse(submissionRefused(WalletError("the connection to the node at ws://stand-in closed")))
+    }
 }
+
+/** Requests a stand-in holds back, answered when a test says. */
+private class HeldRequests {
+    private val lock = ReentrantLock()
+    private val requests = ArrayList<JSONValue>()
+
+    fun add(request: JSONValue) {
+        lock.withLock { requests.add(request) }
+    }
+
+    fun take(): List<JSONValue> = lock.withLock {
+        val all = requests.toList()
+        requests.clear()
+        all
+    }
+
+    /** Waits up to 2 s until a request is held, and takes them all. */
+    fun takeAsked(): List<JSONValue> {
+        for (i in 0 until 400) {
+            val all = take()
+            if (all.isNotEmpty()) return all
+            Thread.sleep(5)
+        }
+        return take()
+    }
+}
+
+/**
+ * Runs `body`, and gives its end, or an error when it does not end within `seconds` (it is cancelled): a test of
+ * something that could wait for ever ends either way.
+ */
+internal suspend fun <T> within(seconds: Double, body: suspend () -> T): Result<T> =
+    withTimeoutOrNull((seconds * 1000).toLong()) {
+        try {
+            Result.success(body())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    } ?: Result.failure(WalletError("did not end within $seconds s"))
 
 /**
  * The node's client over OkHttp's WebSocket, against the stand-in node and, for reads, the public node; each result

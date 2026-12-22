@@ -67,6 +67,12 @@ data class UnshieldedRow(
     /** The block that spent it and the transaction's index in it; both null while unspent. */
     val spentHeight: Long?,
     val spentTxIndex: Long?,
+    /**
+     * Whether its NIGHT already generates Dust (its nonce is in the ledger's generation index); null where the server
+     * gives null (it does not run `core-dust-generations`) or nothing, and in a row stored before the wallet kept it.
+     * A dApp's fee allowance counts NIGHT that generates as 0 (spec 00105, Decisions 10 and 11).
+     */
+    val registeredForDustGeneration: Boolean? = null,
 ) {
     /** An output's name in the wallet: its intent hash and output number. */
     val key: String get() = "$intentHash/$outputNo"
@@ -84,6 +90,8 @@ data class UnshieldedChange(
     val txIndex: Long,
     /** Given only by a server whose messages carry whole rows. */
     val blockTime: String?,
+    /** As a row's. */
+    val registeredForDustGeneration: Boolean? = null,
 ) {
     val key: String get() = "$intentHash/$outputNo"
 }
@@ -200,10 +208,10 @@ internal fun isUnshieldedAddressText(text: String): Boolean {
     return data.isNotEmpty() && data.all { it in bech32 }
 }
 
-/**
- * A row of a route's answer; null for one that is not of the routes' shape. A field the wallet does not keep
- * (`registeredForDustGeneration`) is left.
- */
+/** `registeredForDustGeneration` as a row keeps it: a boolean, or null for null or no field; null `Taken` for another value. */
+private fun generates(value: JSONValue?): Taken<Boolean>? = nullable(value) { it?.bool }
+
+/** A row of a route's answer; null for one that is not of the routes' shape. */
 fun readUnshieldedRow(value: JSONValue): UnshieldedRow? {
     if (value.members == null) return null
     val intentHash = unshieldedHex32(value["intentHash"]) ?: return null
@@ -215,6 +223,7 @@ fun readUnshieldedRow(value: JSONValue): UnshieldedRow? {
     val blockTime = nullable(value["blockTime"]) { it?.string } ?: return null
     val spentHeight = nullable(value["spentHeight"], ::unshieldedInteger) ?: return null
     val spentTxIndex = nullable(value["spentTxIndex"], ::unshieldedInteger) ?: return null
+    val registered = generates(value["registeredForDustGeneration"]) ?: return null
     // Spent at a height and at an index, or at neither; never before it was created.
     if ((spentHeight.value == null) != (spentTxIndex.value == null)) return null
     val spent = spentHeight.value
@@ -222,6 +231,7 @@ fun readUnshieldedRow(value: JSONValue): UnshieldedRow? {
     return UnshieldedRow(
         intentHash = intentHash, outputNo = outputNo, tokenType = tokenType, value = amount, height = height, txIndex = txIndex,
         blockTime = blockTime.value, spentHeight = spentHeight.value, spentTxIndex = spentTxIndex.value,
+        registeredForDustGeneration = registered.value,
     )
 }
 
@@ -233,7 +243,11 @@ private fun readUnshieldedChange(value: JSONValue): UnshieldedChange? {
     val amount = unshieldedAmount(value["value"]) ?: return null
     val txIndex = unshieldedInteger(value["txIndex"]) ?: return null
     val blockTime = nullable(value["blockTime"]) { it?.string } ?: return null
-    return UnshieldedChange(intentHash = intentHash, outputNo = outputNo, tokenType = tokenType, value = amount, txIndex = txIndex, blockTime = blockTime.value)
+    val registered = generates(value["registeredForDustGeneration"]) ?: return null
+    return UnshieldedChange(
+        intentHash = intentHash, outputNo = outputNo, tokenType = tokenType, value = amount, txIndex = txIndex, blockTime = blockTime.value,
+        registeredForDustGeneration = registered.value,
+    )
 }
 
 /** A message's value of `unshielded.changes`; null for one that is not of the topic's shape. */

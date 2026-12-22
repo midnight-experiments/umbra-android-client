@@ -96,9 +96,12 @@ class UnshieldedTransferTests {
             keysFromSecret(phrase).use { it.addresses(network = SentTransferTests.fixture["network"]!!.string!!).unshielded!! }
         }
 
-        /** The synthetic chain's wallet, reading its unshielded tokens, with the made-up rows read up to height 1000. */
-        private fun seeded(storage: Storage, rows: List<UnshieldedRow>? = null): Wallet {
-            val wallet = SentTransferTests.seeded(storage, unshielded = true)
+        /**
+         * The synthetic chain's wallet, reading its unshielded tokens, with the made-up rows read up to height 1000. With
+         * `feeCase`, its Dust is that fee case's of the fixture.
+         */
+        private fun seeded(storage: Storage, rows: List<UnshieldedRow>? = null, feeCase: String? = null): Wallet {
+            val wallet = SentTransferTests.seeded(storage, unshielded = true, feeCase = feeCase)
             val half = unwrap(wallet.unshielded)
             half.state = half.state.copy(outputs = (rows ?: listOf(a, b, c, d, spentRow, markedRow, otherRow)).map { UnshieldedOutput(row = it) })
             if (rows == null) {
@@ -126,7 +129,7 @@ class UnshieldedTransferTests {
 
         private fun record(hash: String, outputs: List<String>, goodUntil: String = "2026-12-02T00:31:20.000Z"): SentTransfer = SentTransfer(
             hash = hash, at = "2026-12-02T00:01:21.000Z", kind = "unshielded", type = night, amount = "1000000", to = recipient,
-            fee = "1603812893287250", feeChain = 1, goodUntil = goodUntil, status = SentStatus.submitted, positions = emptyList(), outputs = outputs,
+            fee = "1603812893287250", feeChains = listOf(1L), goodUntil = goodUntil, status = SentStatus.submitted, positions = emptyList(), outputs = outputs,
             change = "500000",
         )
 
@@ -182,7 +185,8 @@ class UnshieldedTransferTests {
         assertEquals(listOf("5000000", "2000000", "1500000", "500000"), inputs.unshielded.outputs.map { it.value })
         assertEquals(listOf(990uL, 991uL, 992uL, 992uL), inputs.unshielded.outputs.map { it.height })
         assertTrue(inputs.unshielded.outputs.all { Bytes.hex(it.tokenType) == night })
-        assertEquals(1L, inputs.feeChain.chain.index)
+        assertEquals(listOf(1L), inputs.feeChains.map { it.chain.index })
+        assertEquals(listOf(1uL), inputs.dust.map { it.generationIndex })
         assertEquals("local-test", inputs.network)
         // The chain the node is checked against: the Dust state's.
         assertEquals(unwrap(wallet.dust?.state?.manifest?.genesis), inputs.genesis)
@@ -241,14 +245,32 @@ class UnshieldedTransferTests {
         )
         half.changeRow(i) { it.copy(outputNo = 1) }
         // A Dust chain that pays a transfer already sent cannot pay this one.
-        wallet.markSent("aa", positions = emptyList(), chain = 1)
+        wallet.markSent("aa", positions = emptyList(), chains = listOf(1L))
         assertEquals(
-            "no Dust coin of this wallet can pay a fee now: each is waiting for a sync to read its paths, or pays a transfer already sent",
+            "no Dust coin of this wallet can pay a fee now: it holds none, or each pays a transfer already sent",
             asked(half = half, dust = wallet.dust),
         )
     }
 
     // the draft
+
+    /**
+     * The fee from every Dust chain that can pay (spec 00105, F1): the library is given the pool, in ascending index,
+     * and takes the smaller chain whole, then the larger; given the larger alone, it would pay it all.
+     */
+    @Test
+    fun testTheFeeIsPaidByTheChainsTheLibraryChooses() {
+        val wallet = seeded(MemoryStorage(), feeCase = "coins worth less than the fee taken first, completed by the next")
+        val inputs = inputs(wallet, "1000000")
+        assertEquals(listOf(0L, 1L), inputs.feeChains.map { it.chain.index })
+        assertEquals(listOf(0uL, 1uL), inputs.dust.map { it.generationIndex })
+        val drafted = draftUnshieldedTransfer(keys = wallet.keys, inputs = inputs)
+        drafted.clear()
+        val r = drafted.review
+        assertEquals(listOf(0uL, 1uL), r.feeChains.map { it.chain })
+        assertEquals("the smaller chain pays its whole value", inputs.feeChains[0].value, r.feeChains.firstOrNull()?.pays)
+        assertEquals(java.math.BigInteger(r.fee), r.feeChains.fold(java.math.BigInteger.ZERO) { t, c -> t + java.math.BigInteger(c.pays) })
+    }
 
     /**
      * The library's draft: the output its review spends, the change, the height, the limits; the bytes held until
@@ -267,7 +289,8 @@ class UnshieldedTransferTests {
             assertEquals(recipient, r.to)
             assertEquals(night, Bytes.hex(r.tokenType))
             assertEquals(1000uL, r.syncedHeight)
-            assertEquals(1uL, r.feeChain)
+            assertEquals(listOf(1uL), r.feeChains.map { it.chain })
+            assertEquals(listOf(r.fee), r.feeChains.map { it.pays })
             assertTrue(compareDecimal(r.fee, "0") > 0)
             assertEquals(now + 30uL * 60uL, r.ttl)
             assertEquals(minOf(drafted.inputs.dustGoodUntil, r.ttl), r.goodUntil)
@@ -333,7 +356,7 @@ class UnshieldedTransferTests {
     fun testMarksKeepTheOutputsFromTheNextTransferUntilTakenOff() {
         val storage = MemoryStorage()
         val wallet = seeded(storage)
-        wallet.markSent("aa", positions = emptyList(), outputs = listOf(c.key), chain = 1)
+        wallet.markSent("aa", positions = emptyList(), outputs = listOf(c.key), chains = listOf(1L))
         val again = reopened(storage, like = wallet)
         val half = unwrap(again.unshielded)
         assertEquals("aa", half.state.outputs.firstOrNull { it.row.key == c.key }?.sentIn)
@@ -342,7 +365,7 @@ class UnshieldedTransferTests {
         assertEquals("aa", again.dust?.state?.chains?.firstOrNull()?.sentIn)
         assertEquals("an unshielded transfer marks no coin", 0, again.shielded.state.coins.filter { it.sentIn != null }.size)
         // A refusal: the marks off.
-        again.markSent(null, positions = emptyList(), outputs = listOf(c.key), chain = 1)
+        again.markSent(null, positions = emptyList(), outputs = listOf(c.key), chains = listOf(1L))
         val third = reopened(storage, like = wallet)
         assertEquals(listOf(a, b, c, d).map { it.key }, third.unshielded?.spendable(type = night)?.map { it.row.key })
         assertNull(third.dust?.state?.chains?.firstOrNull()?.sentIn)
@@ -361,12 +384,12 @@ class UnshieldedTransferTests {
         val first = draft(wallet, "1000000")
         try {
             assertEquals(listOf(c.key), first.outputKeys)
-            wallet.markSent("aa", positions = emptyList(), outputs = first.outputKeys, chain = null)
+            wallet.markSent("aa", positions = emptyList(), outputs = first.outputKeys, chains = emptyList())
             val second = draft(wallet, "1000000")
             try {
                 assertEquals(listOf(b.key), second.outputKeys)
                 assertTrue(first.outputKeys.toSet().intersect(second.outputKeys.toSet()).isEmpty())
-                wallet.markSent("bb", positions = emptyList(), outputs = second.outputKeys, chain = null)
+                wallet.markSent("bb", positions = emptyList(), outputs = second.outputKeys, chains = emptyList())
                 assertTrue(refusal { draft(wallet, "5500001") }.contains("the outputs that can be spent now hold 5500000, less than 5500001"))
             } finally {
                 second.clear()
@@ -387,7 +410,7 @@ class UnshieldedTransferTests {
         val storage = MemoryStorage()
         val wallet = seeded(storage)
         wallet.record(record("aa", outputs = listOf(c.key)))
-        wallet.markSent("aa", positions = emptyList(), outputs = listOf(c.key), chain = 1)
+        wallet.markSent("aa", positions = emptyList(), outputs = listOf(c.key), chains = listOf(1L))
         val before = millisecondsOf(iso = "2026-12-02T00:05:00Z")
         assertFalse(wallet.settleSent(now = before, scope = SettleScope.unshielded))
         assertFalse(wallet.settleSent(now = before))
@@ -417,7 +440,7 @@ class UnshieldedTransferTests {
         val storage = FailingStorage()
         val wallet = seeded(storage)
         wallet.record(record("aa", outputs = listOf(c.key)))
-        wallet.markSent("aa", positions = emptyList(), outputs = listOf(c.key), chain = 1)
+        wallet.markSent("aa", positions = emptyList(), outputs = listOf(c.key), chains = listOf(1L))
         val half = unwrap(wallet.unshielded)
         half.changeRow(indexOf(half, c.key)) { it.copy(spentHeight = 1001, spentTxIndex = 0) }
         storage.failingSuffix = "/wallet.json"
@@ -438,7 +461,7 @@ class UnshieldedTransferTests {
         val storage = MemoryStorage()
         val wallet = seeded(storage)
         wallet.record(record("aa", outputs = listOf(c.key)))
-        wallet.markSent("aa", positions = emptyList(), outputs = listOf(c.key), chain = 1)
+        wallet.markSent("aa", positions = emptyList(), outputs = listOf(c.key), chains = listOf(1L))
         val after = millisecondsOf(iso = "2026-12-02T00:31:21Z")
         assertTrue(wallet.settleSent(now = after))
         assertNull("the chain is the sync's", wallet.dust?.state?.chains?.firstOrNull()?.sentIn)
@@ -464,13 +487,13 @@ class UnshieldedTransferTests {
         val storage = MemoryStorage()
         val wallet = seeded(storage)
         wallet.record(record("aa", outputs = listOf(c.key)))
-        wallet.markSent("aa", positions = emptyList(), outputs = listOf(c.key), chain = 1)
+        wallet.markSent("aa", positions = emptyList(), outputs = listOf(c.key), chains = listOf(1L))
         var shielded = SentTransfer(
-            hash = "bb", at = "2026-12-02T00:01:22.000Z", type = night, amount = "1", to = "x", fee = "1", feeChain = null,
+            hash = "bb", at = "2026-12-02T00:01:22.000Z", type = night, amount = "1", to = "x", fee = "1", feeChains = null,
             goodUntil = "2026-12-02T00:31:20.000Z", status = SentStatus.submitted, positions = listOf(3L), change = null,
         )
         wallet.record(shielded)
-        wallet.markSent("bb", positions = listOf(3L), chain = null)
+        wallet.markSent("bb", positions = listOf(3L), chains = emptyList())
         assertFalse("not past its limit yet", wallet.settleSent(now = millisecondsOf(iso = "2026-12-02T00:31:20Z"), scope = SettleScope.unshielded))
         val after = millisecondsOf(iso = "2026-12-02T00:31:21Z")
         assertTrue(wallet.settleSent(now = after, scope = SettleScope.unshielded))
@@ -505,18 +528,18 @@ class UnshieldedTransferTests {
         assertTrue(again.transfers[0].isUnshielded)
         val fields = unwrap(r.json.members, "not an object")
         assertEquals(
-            listOf("hash", "at", "kind", "type", "amount", "to", "fee", "feeChain", "goodUntil", "status", "positions", "outputs", "change"),
+            listOf("hash", "at", "kind", "type", "amount", "to", "fee", "feeChains", "goodUntil", "status", "positions", "outputs", "change"),
             fields.map { it.first },
         )
         assertEquals("unshielded", r.json["kind"]?.string)
         assertEquals(listOf(JSONValue.string(c.key)), r.json["outputs"]?.array)
         assertEquals("unshielded", again.view().json["send"]?.get("sent")?.array?.firstOrNull()?.get("kind")?.string)
         val shielded = SentTransfer(
-            hash = "bb", at = "2026-12-02T00:01:22.000Z", type = night, amount = "1", to = "x", fee = "1", feeChain = 1,
+            hash = "bb", at = "2026-12-02T00:01:22.000Z", type = night, amount = "1", to = "x", fee = "1", feeChains = listOf(1L),
             goodUntil = "2026-12-02T03:00:20.000Z", status = SentStatus.submitted, positions = listOf(3L), change = null,
         )
         val plain = unwrap(shielded.json.members, "not an object")
-        assertEquals(listOf("hash", "at", "type", "amount", "to", "fee", "feeChain", "goodUntil", "status", "positions", "change"), plain.map { it.first })
+        assertEquals(listOf("hash", "at", "type", "amount", "to", "fee", "feeChains", "goodUntil", "status", "positions", "change"), plain.map { it.first })
         val before = "{\"hash\":\"cc\",\"at\":\"2026-12-02T00:01:23.000Z\",\"type\":\"$night\",\"amount\":\"1\",\"to\":\"x\",\"fee\":\"1\",\"feeChain\":1," +
             "\"goodUntil\":\"2026-12-02T03:00:20.000Z\",\"status\":\"submitted\",\"positions\":[3],\"change\":null}"
         // Read as the wallet reads its records (Swift's `JSONDecoder`).
@@ -524,6 +547,7 @@ class UnshieldedTransferTests {
         assertNull(old.kind)
         assertNull(old.outputs)
         assertFalse(old.isUnshielded)
+        assertEquals(listOf(1L), old.feeChains)
     }
 }
 

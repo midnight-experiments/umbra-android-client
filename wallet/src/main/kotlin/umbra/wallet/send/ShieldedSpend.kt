@@ -35,12 +35,26 @@ interface ValuedCoin {
 }
 
 /**
- * The coins of `type` (hex) a transfer may spend: unspent, not in a transfer already sent, with a path to the last
- * sync's root. The web wallet's `spendable`.
+ * The coins of `type` (hex) a transfer may spend once synced: unspent, not in a transfer already sent. A coin whose path
+ * waits for a sync is among them: the wallet syncs the coins it chooses before the draft (`coinNotSynced`, Decision 8 of
+ * spec 00105), so the wait is no reason to leave one out. The web wallet's `spendable`.
  */
-fun spendable(wallet: ShieldedWallet, type: String): List<WalletCoin> {
-    val height = wallet.state.manifest?.height
-    return wallet.state.coins.filter { it.type == type && !it.isSpent && it.sentIn == null && it.pathHeight != null && it.pathHeight == height }
+fun spendable(wallet: ShieldedWallet, type: String): List<WalletCoin> =
+    wallet.state.coins.filter { it.type == type && !it.isSpent && it.sentIn == null }
+
+/**
+ * Why a coin is not synced, or null when it is: synced, its path leads to the root of the last sync (its `pathHeight` is
+ * that sync's height) and its group's record is held as `coinPath` takes it (a full group, or the open group read at that
+ * height; a record whose answer failed its check is dropped). A draft spends only synced coins. The web wallet's
+ * `coinNotSynced`.
+ */
+fun coinNotSynced(wallet: ShieldedWallet, coin: WalletCoin): String? {
+    val height = wallet.state.manifest?.height ?: return "the wallet has not synced yet"
+    val pathHeight = coin.pathHeight ?: return "its group was not read yet"
+    if (pathHeight != height) return "its path leads to the root of height $pathHeight, not to the last sync's ($height)"
+    val held = wallet.groups[coin.position / groupSize] ?: return "its group's record was dropped: an answer failed its check"
+    if (!held.full && held.height != height) return "its group was read while filling, at height ${held.height}"
+    return null
 }
 
 /**

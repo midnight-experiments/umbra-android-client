@@ -7,6 +7,11 @@
 //    FR-013), and Review waits for it: this step runs when that sync failed, or the sheet stayed open over 3 minutes.
 //    The parameters are not stored between launches: the fee is priced and the Dust spend dated from a sync this
 //    recent.
+//    **Paths**, then, however recent the last sync, whenever a coin the draft spends or a Dust chain that can pay its
+//    fee is not synced (its path, or a Dust path, not read at the last sync's height: more groups than one padded call
+//    carries, an answer that failed its check, a Night record changed since): syncs whose group tables read every group
+//    missing, 3 at most (`OpenWallet.syncFor`, Decision 8 of spec 00105). Only what is still not synced after them
+//    refuses the transfer, named with why.
 // 2. **Build**: the coins and their paths, the payment and the change, the fee in Dust; the unproved transaction
 //    (`OpenWallet.draft`, in the wallet's line of requests). For an unshielded transfer (NIGHT or another unshielded
 //    token), the outputs that can be spent now, the payment and the change, signed with the wallet's unshielded key,
@@ -26,27 +31,29 @@
 //    `checkWellFormed` (balanced, signed, within the ledger's limits), on this device. A refusal ends the transfer with
 //    the ledger's reason, the node not asked. It is the last guard of the ledger's limit the draft checks.
 // 6. **Node's verdict**, asked without submitting.
-// 7. **Submit**: the coins, or the unshielded outputs, and the Dust chain are marked as spent by the transfer as soon as
-//    the node takes it, and it is followed into a block and to finality; the record is kept with the wallet's data
-//    (`SentTransfer`), an unshielded transfer's with its kind and the outputs it spends. The record is kept from before
-//    the transaction goes to the node (unknown), and again when the node takes it (submitted), so a process ended
-//    while it waits leaves the record the next sync settles the marked coins or outputs by. Android's own: the iOS app
-//    keeps the record when the submission ends, so an app ended in between left coins and a chain marked with no record
-//    to free them, and Android ends background processes.
+// 7. **Submit**: the transfer's record is kept with the wallet's data (`SentTransfer`, as unknown; an unshielded
+//    transfer's with its kind and the outputs it spends) before the transaction goes to the node, and nothing is
+//    submitted when that write fails; the coins, or the unshielded outputs, and the Dust chains are marked as spent by
+//    the transfer as soon as the node takes it (its first status), then the record says submitted; it is followed into a
+//    block and to finality (no block 3 minutes after the first status: the outcome is not known). A process ended while
+//    it waits leaves the record the next sync settles the marked coins or outputs by. A write that fails once the node
+//    has the transaction is said in the outcome, and stops nothing.
 //
 // Then the outcome: accepted (finalized, or in a block), refused (by the node's verdict or at the submission: no coin
 // or output stays marked), a failure before the submission (nothing was submitted), cancelled, or unknown (the node did
-// not say whether it took it; the record says so). A node that gives no answer within a time fails its step with that
-// reason (`withNode`). An expired root (the node's verdict by the ledger's codes, or the Dust spend's time passed before
+// not say whether it took it, or took it and gave no block or failed to give the block: the record says so). Cancel is
+// looked at once more right before the submission, after the wait for the wallet's turn. A node that gives no answer
+// within a time fails its step with that reason (`withNode`). An expired root (the node's verdict by the ledger's codes, or the Dust spend's time passed before
 // the submission) is said, and the transfer is built and proved again from a new sync, twice at most. Nothing is ever
 // submitted twice on its own.
 //
 // One transfer at a time: the Send sheet cannot be closed while one runs. The unproved transaction lives only in the
 // `DraftedTransfer` or `DraftedUnshieldedTransfer`, which the prover clears when its request ends; nothing of it is kept
 // or shown here. Plain `ws://` goes only to a local node (`plainTextRefusal`), checked before each step that asks the
-// node. In debug builds `-UmbraUITestNodeSeconds <n>` shortens the time a node has to answer, and
+// node. In debug builds `-UmbraUITestNodeSeconds <n>` shortens the time a node has to answer,
 // `-UmbraUITestStepPause <s>` holds each step that long once it shows as running, so the UI tests can read and
-// photograph it.
+// photograph it, and `-UmbraUITestWalletTurnPause <s>` holds the wallet's turn before the submission that long, as a
+// sync holding the wallet would.
 //
 // Ported from the iOS wallet's App/UmbraWalletApp/Model/TransferModel.swift.
 
@@ -57,9 +64,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -68,11 +76,13 @@ import umbra.wallet.DraftedTransfer
 import umbra.wallet.DraftedUnshieldedTransfer
 import umbra.wallet.NodeConnection
 import umbra.wallet.NodeRefusal
+import umbra.wallet.NotSynced
 import umbra.wallet.ProofServer
 import umbra.wallet.ProvingState
 import umbra.wallet.SentBlock
 import umbra.wallet.SentStatus
 import umbra.wallet.SentTransfer
+import umbra.wallet.SubmissionUnknown
 import umbra.wallet.UnprovedTransaction
 import umbra.wallet.WalletError
 import umbra.wallet.checkGenesis
@@ -83,6 +93,7 @@ import umbra.wallet.dustText
 import umbra.wallet.expiredReason
 import umbra.wallet.isoString
 import umbra.wallet.nodeVerdict
+import umbra.wallet.submissionRefused
 import umbra.wallet.submitTransaction
 import umbra.wallet.withNode
 import uniffi.ps_client.PsException
@@ -101,7 +112,7 @@ data class TransferStep(
     val note: String = "",
 ) {
     enum class Key(val rawValue: String) {
-        sync("sync"), build("build"), root("root"), chain("chain"), prove("prove"), check("check"), verdict("verdict"), submit("submit"),
+        sync("sync"), paths("paths"), build("build"), root("root"), chain("chain"), prove("prove"), check("check"), verdict("verdict"), submit("submit"),
     }
 
     enum class State(val rawValue: String) { waiting("waiting"), running("running"), done("done"), failed("failed"), skipped("skipped") }
@@ -111,6 +122,7 @@ data class TransferStep(
     val name: String
         get() = when (key) {
             Key.sync -> "Sync"
+            Key.paths -> "Paths"
             Key.build -> "Build"
             Key.root -> "Root against the node"
             Key.chain -> "Chain against the node"
@@ -134,7 +146,7 @@ sealed class TransferOutcome {
 
     data object cancelled : TransferOutcome()
 
-    /** The node did not say whether it took it. */
+    /** The node did not say whether it took it, or took it and the outcome is not known. */
     data class unknown(val value: String) : TransferOutcome()
 
     val text: String
@@ -189,10 +201,19 @@ class TransferModel {
     val answerSeconds: Double
         get() = LaunchArguments.value("-UmbraUITestNodeSeconds")?.toDoubleOrNull() ?: 20.0
 
-    /** Debug builds: a pause at the start of each step, for the UI tests. */
+    /** Debug builds: a pause at the start of each step (or where `argument` says), for the UI tests. */
     private suspend fun pause() {
         val s = LaunchArguments.value("-UmbraUITestStepPause")?.toDoubleOrNull() ?: return
         delay((s * 1000).toLong())
+    }
+
+    /**
+     * Holds the wallet's turn (`-UmbraUITestWalletTurnPause <s>`), as a sync running then would: called in the wallet's
+     * line, which nothing else takes meanwhile.
+     */
+    private fun holdTheWallet() {
+        val s = LaunchArguments.value("-UmbraUITestWalletTurnPause")?.toDoubleOrNull() ?: return
+        Thread.sleep((s * 1000).toLong())
     }
 
     fun attach(app: AppModel, prover: ProverModel) {
@@ -280,6 +301,8 @@ class TransferModel {
         is WalletError -> clause(error.message)
         is PsException.Failed -> clause(error.reason)
         is NodeRefusal -> clause(error.description)
+        is SubmissionUnknown -> clause(error.reason)
+        is NotSynced -> clause(error.message)
         else -> clause(message(error))
     }
 
@@ -361,8 +384,35 @@ class TransferModel {
         }
         if (cancelling) return Round.ended(TransferOutcome.cancelled)
 
+        // Every coin and Dust chain the draft uses synced before it, however recent the last sync (Decision 8 of spec
+        // 00105): a NIGHT transfer uses the Dust alone.
+        val uses: TransferRequest? = if (review.kind == SendKind.shielded) request else null
+        val unsynced = try {
+            app.model.inLine { it.notSynced(uses).isNotEmpty() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return Round.ended(TransferOutcome.failed("No wallet is open: ${words(e)}."))
+        }
+        // The syncs step Paths runs count against the draft's bound in step Build too.
+        var pathsSyncs = 0
+        if (unsynced) {
+            try {
+                pathsSyncs = step(
+                    TransferStep.Key.paths, { app.model.syncFor(uses) },
+                    note = { "${plural(it, "sync")} for the paths of the coins and Dust the transfer uses" },
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                return Round.ended(TransferOutcome.failed("The coins this transfer uses could not be synced: ${words(e)}. Nothing was submitted."))
+            }
+            if (cancelling) return Round.ended(TransferOutcome.cancelled)
+        }
+
         // 2. The unproved transaction: cleared when this round does not get to hold it (the caller cancelled while the
-        // wallet made it, or the step failing after it was made).
+        // wallet made it, or the step failing after it was made). What it uses is checked again in the same request
+        // (`draftSynced`): a message the follower applied since step Paths may have rewritten a chain's record.
         var made: Draft? = null
         val draft = try {
             step(
@@ -370,10 +420,12 @@ class TransferModel {
                 {
                     when (review.kind) {
                         SendKind.shielded -> Draft.shielded(
-                            app.model.inLine(dropped = { it.clear() }) { w -> w.draft(request, now = (w.transferNow() / 1000).toULong()) },
+                            app.model.draftSynced(uses, after = pathsSyncs, dropped = { it.clear() }) { w -> w.draft(request, now = (w.transferNow() / 1000).toULong()) },
                         )
                         SendKind.unshielded -> Draft.unshielded(
-                            app.model.inLine(dropped = { it.clear() }) { w -> w.draftUnshielded(request, now = (w.transferNow() / 1000).toULong()) },
+                            app.model.draftSynced(uses, after = pathsSyncs, dropped = { it.clear() }) { w ->
+                                w.draftUnshielded(request, now = (w.transferNow() / 1000).toULong())
+                            },
                         )
                     }.also { made = it }
                 },
@@ -555,14 +607,21 @@ class TransferModel {
         }
         if (cancelling) return Round.ended(TransferOutcome.cancelled)
 
-        // 7. The submission, which cannot be undone.
+        // 7. The submission, which cannot be undone. The wallet's time is read in the wallet's turn, which a sync may hold.
         val walletNow = try {
-            app.model.inLine { it.transferNow() }
+            app.model.inLine {
+                holdTheWallet()
+                it.transferNow()
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            currentMilliseconds()
+            set(TransferStep.Key.submit, TransferStep.State.failed, note = words(e))
+            return Round.ended(TransferOutcome.failed("The wallet's time could not be read: ${words(e)}. Nothing was submitted."))
         }
+        // Cancel, once more, right before the submission (and before a build again for an expired one): nothing waits
+        // between this and the step.
+        if (cancelling) return Round.ended(TransferOutcome.cancelled)
         try {
             checkStillGood(goodUntil = draft.goodUntil, now = walletNow)
         } catch (e: CancellationException) {
@@ -578,49 +637,54 @@ class TransferModel {
     }
 
     private suspend fun submit(bytes: ByteArray, hash: String, draft: Draft, form: SendReview, node: String, app: AppModel): Round {
-        val positions = draft.positions
-        val outputs = draft.outputs
-        val chain = draft.feeChain
         val noun = draft.noun
+        val model = app.model
         // What sees them spent: a sync, or for unshielded outputs a read of their routes (at a sync, or by the topic).
         val seen = if (form.kind == SendKind.unshielded) "the wallet sees them spent" else "a sync sees them spent"
         var record = SentTransfer(
             hash = hash, at = isoString(milliseconds = currentMilliseconds()), kind = if (form.kind == SendKind.unshielded) "unshielded" else null,
-            type = form.type, amount = form.amount, to = form.to, fee = draft.fee, feeChain = chain,
-            goodUntil = isoString(milliseconds = draft.goodUntil.toLong() * 1000), status = SentStatus.unknown, positions = positions,
-            outputs = outputs.ifEmpty { null }, change = draft.change,
+            type = form.type, amount = form.amount, to = form.to, fee = draft.fee, feeChains = draft.feeChains,
+            goodUntil = isoString(milliseconds = draft.goodUntil.toLong() * 1000), status = SentStatus.unknown, positions = draft.positions,
+            outputs = draft.outputs.ifEmpty { null }, change = draft.change,
         )
         val taken = Taken()
-        val takenRecord = record.copy(status = SentStatus.submitted)
         set(TransferStep.Key.submit, TransferStep.State.running, note = "sent to the node")
         pause()
-        store(record, app)
         val started = System.nanoTime()
+        // The record first, so the marks the node's first status puts on what it spends always have a record that frees
+        // them. When it cannot be written, nothing goes to the node.
+        try {
+            model.inLine { it.record(record) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val reason = words(e)
+            set(TransferStep.Key.submit, TransferStep.State.failed, ms = since(started), note = reason)
+            return Round.ended(
+                TransferOutcome.failed("The transfer's record could not be kept: $reason. Nothing was submitted, and no $noun is marked spent."),
+            )
+        }
+        this.record = record
+        val wasSubmitted = record.copy(status = SentStatus.submitted)
         try {
             val submission = askNode(node) { n, answered ->
                 submitTransaction(n, transaction = bytes, onStatus = { status ->
                     answered()
-                    val first = taken.take()
-                    scope.launch {
-                        set(TransferStep.Key.submit, TransferStep.State.running, note = status)
-                        if (first) {
-                            // The node took it: the coins or outputs and the chain it spends are marked, so they are not offered
-                            // again.
-                            taken.marking = scope.launch {
-                                try {
-                                    app.model.inLine { it.markSent(hash, positions = positions, outputs = outputs, chain = chain) }
-                                } catch (e: CancellationException) {
-                                    throw e
-                                } catch (e: Exception) {
-                                    // The record keeps the transfer; the next sync settles its coins or outputs.
-                                }
-                                store(takenRecord, app)
-                            }
+                    if (taken.take()) {
+                        // The node took it: what it spends is marked (kept in memory when the write fails), then its record
+                        // says so. Started here, before the submission can end, which waits for both writes.
+                        taken.marking = scope.async {
+                            val failed = ArrayList<String>()
+                            mark(wasSubmitted, taken = true, model = model)?.let { failed.add(it) }
+                            val problem = store(wasSubmitted, model = model)
+                            if (problem != null) failed.add(problem) else this@TransferModel.record = wasSubmitted
+                            failed
                         }
                     }
+                    scope.launch { set(TransferStep.Key.submit, TransferStep.State.running, note = status) }
                 })
             }
-            taken.marked()
+            val failed = taken.marked().toMutableList()
             record = record.copy(
                 status = when {
                     submission.finalized != null -> SentStatus.finalized
@@ -632,7 +696,7 @@ class TransferModel {
                 toInBlockMs = submission.toInBlockMs,
                 toFinalizedMs = submission.toFinalizedMs,
             )
-            keep(record, app)
+            keep(record, model = model)?.let { failed.add(it) }
             val f = submission.finalized
             val b = submission.inBlock
             val text = when {
@@ -641,71 +705,103 @@ class TransferModel {
                 else -> "Submitted: the node took it; no block yet."
             }
             set(TransferStep.Key.submit, TransferStep.State.done, ms = since(started), note = record.status.rawValue + (record.height?.let { " at height ${int(it)}" } ?: ""))
-            return Round.ended(TransferOutcome.accepted(text))
+            return Round.ended(TransferOutcome.accepted(text + unsaved(failed)))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            taken.marked()
+            val failed = taken.marked().toMutableList()
             val reason = words(e)
             record = record.copy(error = reason)
-            if (e is NodeRefusal || Regex("reports the transaction as (invalid|dropped|usurped)").containsMatchIn(reason)) {
+            // A lookup that failed, or no block in time, is taken by its type before its words are read: not a refusal.
+            if (submissionRefused(e)) {
                 // Refused, or dropped by the node: nothing was spent; the marks come off.
                 record = record.copy(status = SentStatus.refused)
-                try {
-                    app.model.inLine { it.markSent(null, positions = positions, outputs = outputs, chain = chain) }
-                } catch (e2: CancellationException) {
-                    throw e2
-                } catch (e2: Exception) {
-                    // The next sync settles the coins or outputs.
-                }
-                keep(record, app)
+                mark(record, taken = false, model = model)?.let { failed.add(it) }
+                keep(record, model = model)?.let { failed.add(it) }
                 set(TransferStep.Key.submit, TransferStep.State.failed, ms = since(started), note = reason)
-                return Round.ended(TransferOutcome.refused("The node refused the transaction: $reason. No $noun is marked spent."))
+                return Round.ended(TransferOutcome.refused("The node refused the transaction: $reason. No $noun is marked spent." + unsaved(failed)))
             }
-            record = record.copy(status = if (taken.wasTaken) SentStatus.submitted else SentStatus.unknown)
-            keep(record, app)
+            record = record.copy(status = if (taken.wasTaken && e !is SubmissionUnknown) SentStatus.submitted else SentStatus.unknown)
+            keep(record, model = model)?.let { failed.add(it) }
             set(TransferStep.Key.submit, TransferStep.State.failed, ms = since(started), note = reason)
+            if (e is SubmissionUnknown) {
+                return Round.ended(
+                    TransferOutcome.unknown(
+                        "The node took the transaction; whether the chain holds it is not known: $reason. Its ${noun}s stay marked as " +
+                            "sent until $seen, or until the chain can no longer take it." + unsaved(failed),
+                    ),
+                )
+            }
             if (taken.wasTaken) {
                 return Round.ended(
                     TransferOutcome.unknown(
                         "The node took the transaction, then stopped answering: $reason. Its ${noun}s stay marked as sent until " +
-                            "$seen, or until the chain can no longer take it.",
+                            "$seen, or until the chain can no longer take it." + unsaved(failed),
                     ),
                 )
             }
             return Round.ended(
                 TransferOutcome.unknown(
                     "The node did not answer the submission: $reason. It may or may not reach the chain; its ${noun}s are not " +
-                        "marked, and the record says so.",
+                        "marked, and the record says so." + unsaved(failed),
                 ),
             )
         }
     }
 
-    private suspend fun keep(record: SentTransfer, app: AppModel) {
-        this.record = record
-        store(record, app)
-    }
-
-    /** Keeps `record` with the wallet's data, replacing the one of the same hash; the sheet's record is not changed. */
-    private suspend fun store(record: SentTransfer, app: AppModel) {
-        try {
-            app.model.inLine { it.record(record) }
+    /**
+     * Marks what `record` spends (its coins or outputs, and each Dust chain that pays its fee) with its hash, or takes the
+     * marks off: what failed, in words, or null.
+     */
+    private suspend fun mark(record: SentTransfer, taken: Boolean, model: WalletModel): String? {
+        val hash = if (taken) record.hash else null
+        return try {
+            model.inLine { it.markSent(hash, positions = record.positions, outputs = record.outputs ?: emptyList(), chains = record.feeChains ?: emptyList()) }
+            null
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            // Shown on the sheet; kept with the wallet's data when the wallet is still open.
+            if (taken) {
+                "The marks on what it spends could not all be saved (${words(e)}): those not saved hold in memory only, until " +
+                    "the app ends or the wallet is opened again (a change of its settings opens it again)."
+            } else {
+                "The marks on what it spends could not be taken off (${words(e)})."
+            }
         }
     }
+
+    /** Writes `record` over the one of its hash: what failed, in words, or null. */
+    private suspend fun store(record: SentTransfer, model: WalletModel): String? = try {
+        model.inLine { it.record(record) }
+        null
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        "Its record could not be updated to ${record.status.rawValue} (${words(e)})."
+    }
+
+    /**
+     * The wallet's record, then the sheet's, which says what Details holds: what failed, in words, or null (the sheet's
+     * record left as it was).
+     */
+    private suspend fun keep(record: SentTransfer, model: WalletModel): String? {
+        store(record, model)?.let { return it }
+        this.record = record
+        return null
+    }
+
+    /** The writes that failed, after an outcome's words. */
+    private fun unsaved(failed: List<String>): String = if (failed.isEmpty()) "" else " " + failed.joinToString(" ")
 }
 
-/** Whether the node took a submission (its first status), and the marking that follows. */
+/** Whether the node took a submission (its first status), and the writes that follow. */
 private class Taken {
     private val lock = ReentrantLock()
     private var taken = false
-    private var stored: Job? = null
+    private var stored: Deferred<List<String>>? = null
 
-    var marking: Job?
+    /** The marks' write and the record's, started at the first status: the writes that failed, in words. */
+    var marking: Deferred<List<String>>?
         get() = lock.withLock { stored }
         set(value) {
             lock.withLock { stored = value }
@@ -720,23 +816,26 @@ private class Taken {
 
     val wasTaken: Boolean get() = lock.withLock { taken }
 
-    /** Waits for the marking, if the node took the transaction. */
-    suspend fun marked() {
-        // The marking is started on the main thread just after the first status: give it the moment to start.
-        var tries = 0
-        while (tries < 50 && wasTaken && marking == null) {
-            delay(10)
-            tries += 1
-        }
-        marking?.join()
-    }
+    /**
+     * Waits for the writes, if the node took the transaction (they are started before the first status's handler
+     * returns): those that failed.
+     */
+    suspend fun marked(): List<String> = marking?.await() ?: emptyList()
 }
 
 /**
  * The proofs a transfer takes: one for each coin spent, one for each new coin (the payment and the change), one for
- * the Dust spend that pays the fee.
+ * each Dust spend that pays the fee (one a chain that pays).
  */
-fun transferProofs(r: TransferReview): Int = r.inputs.size + (if (r.change == null) 1 else 2) + 1
+fun transferProofs(r: TransferReview): Int = r.inputs.size + (if (r.change == null) 1 else 2) + r.feeChains.size
+
+/** The Dust chains that pay a fee, as a step's note names them: "chain 3", "chains 3 and 5", "chains 3, 5 and 8". */
+fun chainsText(chains: List<Long>): String {
+    val names = chains.map { it.toString() }
+    val last = names.lastOrNull() ?: return "no chain"
+    if (names.size == 1) return "chain $last"
+    return "chains ${names.dropLast(1).joinToString(", ")} and $last"
+}
 
 /** A round's draft: a shielded transfer's or an unshielded one's, and what the steps after it read of it. */
 private sealed class Draft {
@@ -758,12 +857,12 @@ private sealed class Draft {
 
     /**
      * Its proofs: a shielded transfer's (`transferProofs`); an unshielded transfer's outputs are signed, not proved, so
-     * it has its Dust spend's alone.
+     * it has its Dust spends' alone.
      */
     val proofs: Int
         get() = when (this) {
             is shielded -> transferProofs(drafted.review)
-            is unshielded -> 1
+            is unshielded -> drafted.review.feeChains.size
         }
 
     /** The prover's name for it. */
@@ -779,12 +878,12 @@ private sealed class Draft {
             is shielded -> {
                 val r = drafted.review
                 "${plural(r.inputs.size, "coin")} spent against the root of height ${int(r.rootHeight.toLong())}; " +
-                    "${if (r.change == null) "no change" else "change back to this wallet"}; fee ${dust(r.fee)} DUST from chain ${r.feeChain}"
+                    "${if (r.change == null) "no change" else "change back to this wallet"}; fee ${dust(r.fee)} DUST from ${chainsText(feeChains)}"
             }
             is unshielded -> {
                 val r = drafted.review
                 "${plural(r.outputs.size, "output")} spent, each signed with the unshielded key; " +
-                    "${if (r.change == null) "no change" else "change back to this wallet"}; fee ${dust(r.fee)} DUST from chain ${r.feeChain}"
+                    "${if (r.change == null) "no change" else "change back to this wallet"}; fee ${dust(r.fee)} DUST from ${chainsText(feeChains)}"
             }
         }
 
@@ -794,10 +893,11 @@ private sealed class Draft {
             is unshielded -> drafted.review.fee
         }
 
-    val feeChain: Long
+    /** The Dust chains that pay its fee, by generation index, in the order the draft took them. */
+    val feeChains: List<Long>
         get() = when (this) {
-            is shielded -> drafted.review.feeChain.toLong()
-            is unshielded -> drafted.review.feeChain.toLong()
+            is shielded -> drafted.review.feeChains.map { it.chain.toLong() }
+            is unshielded -> drafted.review.feeChains.map { it.chain.toLong() }
         }
 
     /**

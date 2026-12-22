@@ -84,13 +84,17 @@ class SendFormTest {
     private fun problem(v: WalletView, address: String, amount: String, type: String = usdc): String? =
         (reviewSendForm(v, type = type, address = address, amountText = amount).exceptionOrNull() as? SendProblem)?.text
 
+    /**
+     * Unspent and not in a transfer sent; a coin with no path at the last root counts too (spec 00105, Decision 8): the
+     * transfer syncs the coins it chooses before its draft (step Paths).
+     */
     @Test
-    fun spendableCoinsAreUnspentUnsentAndAtTheLastRoot() {
+    fun spendableCoinsAreUnspentAndUnsent() {
         val coins = listOf(
             coin(1, "1"), coin(2, "2", spent = true), coin(3, "3", sentIn = "ab"), coin(4, "4", pathHeight = null),
             coin(5, "5", pathHeight = height - 1), coin(6, "6", type = other),
         )
-        assertEquals(listOf(1L), spendableCoins(view(coins), type = usdc).map { it.position })
+        assertEquals(listOf(1L, 4L, 5L), spendableCoins(view(coins), type = usdc).map { it.position })
         assertEquals(listOf(6L), spendableCoins(view(coins), type = other).map { it.position })
         assertEquals("1500000", sumValues(two))
         // Typed: the outputs' sum is another function of the same name.
@@ -127,10 +131,14 @@ class SendFormTest {
     @Test
     fun refusesMoreThanTheWalletCanSendNow() {
         assertEquals("The wallet can send 1.5 twUSDC now.", problem(view(two), to, "1.6"))
-        // A coin with no path to the last root counts in the balance and waits for a sync.
+        // A coin with no path to the last root can be sent: the transfer syncs the coins it uses before its draft (step
+        // Paths, Decision 8 of spec 00105).
+        assertNull(problem(view(two + coin(3, "2000000", pathHeight = null)), to, "2"))
+        assertEquals("The wallet can send 3.5 twUSDC now.", problem(view(two + coin(3, "2000000", pathHeight = null)), to, "3.6"))
+        // A coin in a transfer sent and not seen yet counts in the balance and cannot be sent.
         assertEquals(
-            "The wallet can send 1.5 twUSDC now (the rest waits for a sync).",
-            problem(view(two + coin(3, "2000000", pathHeight = null)), to, "2"),
+            "The wallet can send 1.5 twUSDC now (the rest is in a transfer sent and not seen yet).",
+            problem(view(two + coin(3, "2000000", sentIn = "ab".repeat(32))), to, "2"),
         )
     }
 

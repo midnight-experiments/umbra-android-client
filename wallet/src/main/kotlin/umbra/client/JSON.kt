@@ -42,11 +42,14 @@ data class JSONNumber(
 
     companion object {
         /**
-         * A double as JavaScript's `String(number)` writes it, for the values the documents hold: an integer below 10^21
-         * with no fraction, anything else in its shortest form (as Swift's `"\(value)"` writes it).
+         * A double as JavaScript's `String(number)` writes it: a whole number below 10^21 with no fraction or exponent
+         * (exact below 2^53; from there the shortest digits that read back the same, padded with zeros), anything else
+         * in its shortest form (as Swift's `"\(value)"` writes it).
          */
         internal fun write(value: Double): String {
-            if (value.isFinite() && value == Math.floor(value) && Math.abs(value) < 1e21) return value.toLong().toString()
+            val whole = value.isFinite() && value == Math.floor(value)
+            if (whole && Math.abs(value) < 9007199254740992.0) return value.toLong().toString()
+            if (whole && Math.abs(value) < 1e21) return (if (value < 0) "-" else "") + wholeDigits(Math.abs(value))
             var text = swiftDescription(value)
             val e = text.indexOf('e')
             if (e >= 0 && e + 1 < text.length && text[e + 1] != '-' && text[e + 1] != '+') {
@@ -561,6 +564,15 @@ internal fun swiftDescription(value: Double): String {
         out.append(digits).append("0".repeat(exponent - digits.length)).append(".0")
     }
     return out.toString()
+}
+
+/**
+ * A whole number from 2^53 to 10^21: the shortest digits that read back the same, padded with zeros to the decimal
+ * point (a double's digits from 2^53 on are fewer than its integer digits).
+ */
+private fun wholeDigits(value: Double): String {
+    val (digits, exponent) = shortestDigits(value)
+    return if (digits.length >= exponent) digits.substring(0, exponent) else digits + "0".repeat(exponent - digits.length)
 }
 
 /**

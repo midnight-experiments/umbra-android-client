@@ -1,7 +1,8 @@
 // The stand-in `mod-shielded` of the iOS wallet's `TopicTests.swift` (the rest of those tests is ported with the
 // following): its files grow with the fixture chain's heights (the commitments file of
 // `commitments-file/fixture-chain.json`, two made-up nullifier entries a height), it serves every file and the manifest
-// as of each height published, names its height in `X-Umbra-Height`, and serves no masks and no calls (`404`).
+// as of each height published, names its height in `X-Umbra-Height`, and serves no masks and no calls (`404`); and a
+// transport in front of it that answers the routes a test names (`RoutedTransport`).
 // Ported from the iOS wallet's `Tests/UmbraWalletTests/TopicTests.swift`.
 
 package umbra.wallet
@@ -144,6 +145,23 @@ class StandInShielded(height: Long) {
         val last = if (ends[1].isEmpty()) bytes.size - 1L else minOf(ends[1].toLong(), bytes.size - 1L)
         headers["content-range"] = "bytes $first-$last/${bytes.size}"
         return HTTPResponse(status = log(206), headers = headers.toMap(), body = bytes.copyOfRange(first.toInt(), last.toInt() + 1))
+    }
+}
+
+/**
+ * In front of `ShieldedWithTables`: `answer` answers the requests it takes (null passes one on); `/shielded/…` goes to
+ * the stand-in module, any other path is answered `404` in the core's envelope. Every request's path is kept.
+ */
+class RoutedTransport(module: StandInShielded, val answer: (HTTPRequest) -> HTTPResponse?) : HTTPTransport {
+    val shielded = ShieldedWithTables(module)
+    private val lock = ReentrantLock()
+    private val pathsNow = ArrayList<String>()
+
+    val paths: List<String> get() = lock.withLock { pathsNow.toList() }
+
+    override suspend fun send(request: HTTPRequest): HTTPResponse {
+        lock.withLock { pathsNow.add(request.url.path) }
+        return answer(request) ?: shielded.send(request)
     }
 }
 

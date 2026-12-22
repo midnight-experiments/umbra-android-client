@@ -33,10 +33,14 @@ data class SyncOptions(
     /**
      * The most calls a sync sends to `commitments` (and, for Dust, `first-coins`) for its candidates' records. A second
      * call to a name at one height shows the server that the wallet reads more rows of one table than a call holds;
-     * candidates beyond the calls sent wait for the next sync. The group tables get one call a sync.
+     * candidates beyond the calls sent wait for the next sync (but Dust's in the sync a spend runs for its paths). The
+     * group tables get one call a sync, but in the sync a spend runs for its paths (`UpdateHow.allPaths`).
      */
     val maxCalls: Long = 1,
-    /** Whether a sync reads the shielded `paths` table: on the wallet's schedule (every sync), or never. */
+    /**
+     * Whether a sync reads the shielded `paths` table: on the wallet's schedule (every sync), or only in the sync a
+     * spend runs for the paths of the shielded coins it uses (`UpdateHow.allPaths`).
+     */
     val readShieldedPaths: Boolean = true,
     /**
      * The first wait, in seconds, before a read as of a height the server has not reached (`409 height-ahead`) is asked
@@ -68,6 +72,19 @@ data class UpdateHow(
      * its files' etags need. Not when a private read follows at T (a sync), which reads it.
      */
     val readsChain: Boolean = true,
+    /**
+     * Whether a private read sends the shielded `paths` call: once a sync, so a half that reads privately again after its
+     * target moved sends none, and the coins it found wait for their paths until the next sync (spec 00105, B3).
+     */
+    val callsPaths: Boolean = true,
+    /**
+     * The sync a spend runs before its draft, for the paths of the coins it uses (Decision 8 of spec 00105), set for each
+     * module with something not synced: its group tables' calls (`paths`, and Dust's `generation-paths`) read every
+     * group the wallet lacks, and Dust's `first-coins` call every candidate's record, in as many padded calls as they
+     * take, in place of one call whose rows beyond it wait for the next sync. The shielded `paths` call is sent at every
+     * private read of such a sync, also after its target moved.
+     */
+    val allPaths: Boolean = false,
 )
 
 /**

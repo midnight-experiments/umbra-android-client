@@ -1,8 +1,9 @@
 // The clipboard: an address copied as it is; a wallet's words copied as sensitive (Android 13 and later show no preview
 // of them, and keyboards offer them in no suggestion) and cleared after two minutes, as the iOS app's pasteboard item
-// expires; words pasted into the Restore field taken off the clipboard at once. What the clipboard held is never logged
-// or kept: to tell its own words from another app's copy at the end of the two minutes, the app keeps only their
-// SHA-256.
+// expires; words pasted into the Restore field taken off the clipboard at once (by its Paste button, its menu's Paste,
+// Ctrl+V, or a keyboard's paste, which hands the field the clipboard's text as typed text). What the clipboard held is
+// never logged or kept: to tell its own words from another app's copy at the end of the two minutes, the app keeps only
+// their SHA-256.
 //
 // Android has no counterpart to the iOS pasteboard's "this device only": a clipboard that syncs to other devices
 // (some vendors' cloud clipboards) may take what is copied, sensitive or not.
@@ -104,6 +105,24 @@ object Clipboard {
         } else {
             manager.setPrimaryClip(ClipData.newPlainText("", ""))
         }
+    }
+
+    /**
+     * Takes the clipboard's text off it when it is `text` (spaces at the ends aside): a keyboard's paste, which hands the
+     * field the clipboard's text as typed text. Says whether it did. Reads the clipboard only when it holds text.
+     */
+    fun takeIfHolding(context: Context, text: String): Boolean {
+        val manager = manager(context) ?: return false
+        if (manager.primaryClipDescription?.hasMimeType("text/*") != true) return false
+        val now = try {
+            manager.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
+        } catch (e: SecurityException) {
+            null
+        } ?: return false
+        if (now.trim() != text.trim()) return false
+        stopWatching(manager)
+        clear(manager)
+        return true
     }
 
     /** The clipboard's text, taken off it: what the Restore field's Paste puts in the field. Null when it holds none. */

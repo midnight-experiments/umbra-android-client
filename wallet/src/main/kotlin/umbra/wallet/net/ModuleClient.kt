@@ -237,6 +237,7 @@ fun describeError(error: Throwable): String = when (error) {
     is RangeError -> "RangeError: ${error.message}"
     is Failure -> "Error: ${error.message}"
     is ManifestError -> "ManifestError: ${error.description}"
+    is NotSynced -> "NotSynced: ${error.message}"
     else -> "Error: $error"
 }
 
@@ -247,7 +248,7 @@ fun describeError(error: Throwable): String = when (error) {
 internal val heightAheadSteps: List<Double> = listOf(1.0, 2.0, 4.0, 8.0, 10.0)
 
 /** The requests to one sync module. */
-class ModuleClient(
+class ModuleClient internal constructor(
     base: String,
     val module: SyncModule,
     private val transport: HTTPTransport,
@@ -261,7 +262,19 @@ class ModuleClient(
     private val waitsBeyondCommitted: Boolean = true,
     /** Told of each such wait, for the sync's log. */
     private val onWait: ((String) -> Unit)? = null,
+    /** The PIR clients of the tables this module's calls read (the Rust library's; a test's stand-in). */
+    internal val pirTables: PirTables,
 ) {
+    constructor(
+        base: String,
+        module: SyncModule,
+        transport: HTTPTransport,
+        meter: Meter,
+        heightAheadWait: Double = 1.0,
+        waitsBeyondCommitted: Boolean = true,
+        onWait: ((String) -> Unit)? = null,
+    ) : this(base, module, transport, meter, heightAheadWait, waitsBeyondCommitted, onWait, rustPirTables)
+
     private val base: String = base.trimEnd('/')
 
     private suspend fun send(method: String, path: String, headers: Map<String, String> = emptyMap(), body: ByteArray? = null): Pair<HTTPResponse, Double> {
@@ -332,7 +345,18 @@ class ModuleClient(
         ok: List<Int>,
         what: String,
         asOf: Long? = null,
-    ): ByteArray {
+    ): ByteArray = answer(method, path, headers = headers, body = body, ok = ok, what = what, asOf = asOf).body
+
+    /** `bytes`, the whole answer. */
+    private suspend fun answer(
+        method: String,
+        path: String,
+        headers: Map<String, String> = emptyMap(),
+        body: ByteArray? = null,
+        ok: List<Int>,
+        what: String,
+        asOf: Long? = null,
+    ): HTTPResponse {
         val (response, started) = if (asOf != null) {
             sendAsOf(method, path, height = asOf, headers = headers, what = what)
         } else {
@@ -345,7 +369,7 @@ class ModuleClient(
             throw error
         }
         count(method, path, status = response.status, up = up, down = response.body.size.toLong(), started = started)
-        return response.body
+        return response
     }
 
     private fun manifest(bytes: ByteArray): Manifest = parseManifest(module, String(bytes, Charsets.UTF_8), profiles = listOf(Profile.ipirSp1))
@@ -410,10 +434,18 @@ class ModuleClient(
             val headers = LinkedHashMap<String, String>()
             headers["Range"] = ModuleRoutes.range(at until last)
             if (etag != null) headers["If-Match"] = ModuleRoutes.ifMatch(etag)
-            val bytes = this.bytes(
+            val response = answer(
                 "GET", ModuleRoutes.file(module, name = name, height = height), headers = headers.toMap(), ok = listOf(206, 200),
                 what = "file/$name${height?.let { " of height $it" } ?: ""}", asOf = height,
             )
+            val bytes = response.body
+            // A `206` is taken only for the range asked: a cache may answer another range of the same length. A `200` is
+            // the whole file, taken only for a range from its first byte (spec 00105, C1).
+            val range = ContentRange(response.headers["content-range"])
+            if (if (response.status == 206) range?.first != at || range?.last != last - 1 else at != 0L) {
+                val got = if (response.status == 206) "a 206 whose Content-Range is ${response.headers["content-range"] ?: "missing"}" else "the whole file"
+                throw RouteAnswerError.server(status = response.status, code = "wrong-range", message = "file/$name: asked bytes $at to ${last - 1}, got $got")
+            }
             // A whole file answered `200` to a range that covers it is the same bytes; any other length is not this range.
             if (bytes.size.toLong() != last - at) {
                 throw RouteAnswerError.server(
@@ -498,6 +530,14 @@ class ModuleClient(
                     if (firstByte != at) throw malformed(response, "got bytes $firstByte to $lastByte")
                     if (response.body.size.toLong() != lastByte - firstByte + 1) {
                         throw malformed(response, "got ${response.body.size} bytes for the range $firstByte to $lastByte")
+                    }
+                    // A pinned read joins its answers only under one strong `ETag`: the first answer's, when more follow, and
+                    // each later one's the same (spec 00105, C1).
+                    if (pinned && answers == 1 && lastByte != total - 1 && tag == null) {
+                        throw malformed(response, "got a first answer of a pinned read with no strong ETag")
+                    }
+                    if (pinned && answers > 1 && tag != firstEtag) {
+                        throw malformed(response, "got an answer whose ETag is ${tag ?: "missing"}, not the first answer's")
                     }
                     out.add(response.body)
                     received += response.body.size

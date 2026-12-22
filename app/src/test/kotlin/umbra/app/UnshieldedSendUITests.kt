@@ -4,8 +4,9 @@
 //   turned off, Send offers the shielded tokens only and says why; with it on, the unshielded tokens are offered as
 //   such, the form asks for an unshielded address with no address book, checks it, leaves out the output a transfer
 //   already sent spends, and reviews the outputs a transfer would spend, with one proof to make.
-// - `testUnshieldedSendAccepted`, on the transfer fixture's made-up NIGHT outputs against the stand-in node: build, the
-//   chain against the node, one proof, the check before the node, the node's verdict and the submission; the output
+// - `testUnshieldedSendAccepted`, on the transfer fixture's made-up NIGHT outputs against the stand-in node: the Dust
+//   chain's paths waiting (`-UmbraUITestPathsWait`), synced at step Paths (Decision 8 of spec 00105); build, the chain
+//   against the node, one proof, the check before the node, the node's verdict and the submission; the output
 //   pending on the Wallet screen; the record in Details; a sync where the height arrives (the output spent, the change a
 //   new output, the record settled); the same after a relaunch.
 // - `testUnshieldedSendRefused`: a NIGHT transfer of three outputs with change, refused by the draft before any proof
@@ -228,7 +229,9 @@ class UnshieldedSendUITests : WalletUITest() {
     fun testUnshieldedSendAccepted() {
         assumeTrue(sendingSkip, sendingStandIns)
         val submitted = submissions()
-        launchTransferFixture()
+        // The Dust chain's paths wait (`-UmbraUITestPathsWait`): step Paths syncs them before the draft (Decision 8 of
+        // spec 00105).
+        launchTransferFixture(extra = listOf("-UmbraUITestPathsWait"))
         configureSending("/accept")
         readUnshieldedOnTheTransferFixture()
         val spent = nightOutput("1.5")
@@ -242,13 +245,15 @@ class UnshieldedSendUITests : WalletUITest() {
         materialFromTheReview()
         shot("unshielded-review-ready")
 
-        val steps = listOf("build", "chain", "prove", "check", "verdict", "submit")
+        val steps = listOf("paths", "build", "chain", "prove", "check", "verdict", "submit")
         // No step is photographed running: each step's line is read after the outcome, as the iOS test does.
         val outcome = sendNow(prefix = "unshielded-")
         assertTrue(outcome, outcome.startsWith("Accepted: finalized in block 1,001. Its outputs show as sent until the wallet sees them spent."))
         val hash = el("transfer-hash").label
         assertTrue(hash, Regex("^[0-9a-f]{64}$").matches(hash))
         shot("unshielded-accepted")
+        // Step Paths first, while the sheet shows its top: the steps after it scroll it out of view.
+        assertTrue(stepLine("paths"), stepLine("paths").contains("1 sync for the paths of the coins and Dust the transfer uses"))
         for (step in steps) {
             assertTrue(stepLine(step), stepLine(step).contains(": done"))
         }

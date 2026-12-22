@@ -1134,15 +1134,51 @@ class UmbraWalletAppUITests : WalletUITest() {
         assertTrue(el("review-amount").label, el("review-amount").label.contains("1.5"))
         assertTrue(el("review-change").label, el("review-change").label.contains("11"))
 
-        // A token whose coin waits for a sync: nothing of it can be sent now.
+        // A token whose coin waits for a sync of its path: it counts, as the transfer syncs the coins it uses before its
+        // draft (step Paths, Decision 8 of spec 00105).
         bring(el("send-back"))
         el("send-back").tap()
         el("send-token").tap()
         val eth = Element("twETH", listOf(androidx.compose.ui.test.hasText("twETH", substring = true) and androidx.compose.ui.test.hasAnyAncestor(hasTestTag("menu")) to false))
         assertTrue(eth.waitForExistence(5.0))
         eth.tap()
+        type("send-amount", "0.02")
+        refused("The wallet can send 0.01 twETH now.")
         type("send-amount", "0.01")
-        refused("The wallet can send 0 twETH now (the rest waits for a sync).")
+        review.tap()
+        assertTrue(el("review-coins").waitForExistence(5.0))
+        assertTrue(el("review-coins").label, el("review-coins").label.contains("1 coin of 0.01"))
+    }
+
+    /**
+     * Spec 00105, E3: the review of 1,234,567.123456789012345678 twETH shows every digit, the amount on as many lines as
+     * it takes; the fixture wallet's twETH coin holds one base unit more (`-UmbraUITestFixtureEth`), so the change is one
+     * base unit. (The iOS test is `SendUITests.testReviewShowsEveryDecimal`; here beside the Send form's test, on the
+     * same fixture wallet.)
+     */
+    @Test
+    fun testReviewShowsEveryDecimal() {
+        launch(listOf("-UmbraUITestReset", "-UmbraUITestFixture", "-UmbraUITestFixtureEth", "1234567123456789012345679"))
+        assertTrue(el("token-twUSDC").waitForExistence(20.0))
+        openSend()
+        val review = el("send-review")
+        assertTrue(review.waitForExistence(5.0))
+        el("send-token").tap()
+        val eth = Element("twETH", listOf(androidx.compose.ui.test.hasText("twETH", substring = true) and androidx.compose.ui.test.hasAnyAncestor(hasTestTag("menu")) to false))
+        assertTrue(eth.waitForExistence(5.0))
+        eth.tap()
+        type("send-address", otherAddress)
+        type("send-amount", "1234567.123456789012345678")
+        review.tap()
+        val amount = el("review-amount")
+        assertTrue("the review", amount.waitForExistence(15.0))
+        assertTrue(amount.label, amount.label.contains("1,234,567.123456789012345678"))
+        assertTrue(el("review-coins").label, el("review-coins").label.contains("1 coin of 1,234,567.123456789012345679"))
+        assertTrue(el("review-change").label, el("review-change").label.contains("0.000000000000000001"))
+        // Wrapped at its full size: more than one line of the 34-point figure.
+        assertTrue("${amount.frame}", amount.frame.height > 60f)
+        record("send.txt", "review of 18 decimals\t${amount.label}; ${el("review-change").label}; amount ${amount.frame}")
+        shot("review-every-decimal")
     }
 
     /**

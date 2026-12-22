@@ -13,8 +13,9 @@
 //    checked against its etag (a first sync's files, and the bytes the topic's messages appended, are checked here);
 // 4. for a private read: the masks that changed at T, the candidates' records in a padded call to `commitments` at T
 //    (each settled by decrypting the coin and recomputing its commitment), and one padded call to `paths` for the groups
-//    of the coins it holds no record of a full group for, each path checked against T's root. A coin whose group was
-//    read full has its path assembled again at every later height from public data, with no call.
+//    of the coins it holds no record of a full group for (in the sync a spend runs for its paths, as many calls as those
+//    groups take), each path checked against T's root. A coin whose group was read full has its path assembled again at
+//    every later height from public data, with no call.
 //
 // A module whose files a topic message brought to T skips 1 and 2, and reads as of T, for a private read, the group
 // roots, which a message does not carry. No update reads the latest manifest. Where a coin was spent (`nullifiers`'
@@ -187,6 +188,12 @@ data class ShieldedStored(
     val groups: Map<Long, GroupRecord>,
     /** The height the files are at. */
     val filesHeight: Long? = null,
+    /**
+     * The nullifier entries every coin was compared with when the state was written: the file is written first, so the
+     * entries past this count are compared at load. Absent in a state of an earlier build: the whole file is compared
+     * once (spec 00105, B8).
+     */
+    val nullifiersCompared: Long? = null,
 )
 
 /** What a sync did, for the report. */
@@ -203,8 +210,14 @@ data class ShieldedSummary(
     val pending: Long,
     val first: Boolean,
 ) {
-    /** The same summary with the entries scanned and the candidates found over a whole sync or update, its passes added. */
-    internal fun over(entries: Long, candidates: Long): ShieldedSummary = copy(newEntries = entries, newCandidates = candidates)
+    /**
+     * The same summary with the entries scanned and the candidates found over a whole sync or update, its passes added,
+     * and what an `earlier` private read of the run settled and dropped (spec 00105, B3).
+     */
+    internal fun over(entries: Long, candidates: Long, earlier: ShieldedSummary? = null): ShieldedSummary = copy(
+        newEntries = entries, newCandidates = candidates, settled = settled + (earlier?.settled ?: 0L), dropped = dropped + (earlier?.dropped ?: 0L),
+        first = earlier?.first ?: first,
+    )
 }
 
 /** The wallet's shielded half: what it holds, kept in storage between sessions. */
@@ -321,6 +334,31 @@ class ShieldedWallet internal constructor(
             if (bytes != null) loaded[name] = bytes
         }
         masks = loaded
+        // A process ended between the nullifier file and the state: the entries the state was not compared with.
+        markSpent(from = maxOf(stored.nullifiersCompared ?: 0L, state.start.nullifiers))
+    }
+
+    /**
+     * Compares every coin's nullifier with the nullifier entries held from entry `from` on, with no request: a match
+     * makes the coin spent. Returns how many coins became spent.
+     */
+    internal fun markSpent(from: Long): Int {
+        if (nullifiersHeld <= from) return 0
+        val range = nullifiers.copyOfRange(((from - state.start.nullifiers) * nullifierEntryBytes).toInt(), nullifiers.size)
+        var spent = 0
+        val coins = state.coins.toMutableList()
+        for (i in coins.indices) {
+            val matches = nullifierMatches(range, nullifier = Bytes.fromHex(coins[i].nullifier, length = 32), first = from)
+                .filter { !coins[i].spentEntries.contains(it) }
+            if (matches.isEmpty()) continue
+            if (coins[i].spentEntries.isEmpty()) spent += 1
+            var coin = coins[i].copy(spentEntries = coins[i].spentEntries + matches)
+            // A new matching entry puts the question of where it was spent again.
+            if (coin.spend == SpendPlace.notSpent) coin = coin.copy(spend = null)
+            coins[i] = coin.copy(cleanReads = emptyList())
+        }
+        state = state.copy(coins = coins.toList())
+        return spent
     }
 
     /** Writes the files that changed, every block of masks, then the state. */
@@ -343,6 +381,14 @@ class ShieldedWallet internal constructor(
         writeState()
     }
 
+    /**
+     * A file read whole again in place of the copy: the next save writes it, though its length may be the copy's (spec
+     * 00105, B7).
+     */
+    internal fun replaced(name: String) {
+        written = written - name
+    }
+
     private fun writeFiles() {
         for ((name, bytes) in listOf("commitments" to commitments, "nullifiers" to nullifiers, "roots" to roots)) {
             if (written[name] == bytes.size) continue
@@ -356,6 +402,7 @@ class ShieldedWallet internal constructor(
             genesis = state.genesis, manifest = state.manifest?.let { writeManifest(it) },
             start = listOf(state.start.commitments, state.start.nullifiers), scanned = state.scanned,
             candidates = state.candidates, coins = state.coins, groups = groups, filesHeight = state.filesHeight,
+            nullifiersCompared = nullifiersHeld,
         )
         stateFile.update { it.copy(shielded = stored) }
     }
@@ -565,6 +612,7 @@ private suspend fun shieldedPrivate(
             val (roots, hash) = apply(read, to = wallet.roots)
             wallet.roots = roots
             wallet.rootsHash = hash
+            if (read.kind == TailRead.Kind.replace) wallet.replaced("roots")
             wallet.state = wallet.state.copy(readAt = target)
             note("as of height $target, what a topic message does not carry: group roots $before → ${wallet.rootsHeld}; ${checkWords(listOf(read))}")
         }
@@ -651,9 +699,10 @@ private suspend fun shieldedPrivate(
             val unspent = wallet.state.coins.indices.filter { !wallet.state.coins[it].isSpent && wallet.state.coins[it].position < size }
             var read = 0
             var sent = Pair(0L, 0L)
-            if (options.readShieldedPaths) {
+            if ((options.readShieldedPaths && how.callsPaths) || how.allPaths) {
                 // The groups the wallet holds no full record of, as many as one call carries; the rest wait for the next read.
-                val room = manifest.profile.requestsPerTable(tables = pathsEntry.tables!!)
+                // In a spend's sync (`allPaths`), every one of them, in as many calls as they take.
+                val room = if (how.allPaths) Long.MAX_VALUE else manifest.profile.requestsPerTable(tables = pathsEntry.tables!!)
                 val taken = HashMap<Long, Set<Long>>()
                 val wanted = ArrayList<Long>()
                 for (i in unspent) {
@@ -666,7 +715,7 @@ private suspend fun shieldedPrivate(
                 }
                 val result = readRecords(
                     client, manifest, masks = wallet.masks, name = "paths", keys = wanted.toList(), recordBytes = (groupSize * nodeBytes).toLong(),
-                    options = ReadOptions(padding = options.padding, maxCalls = 1),
+                    options = ReadOptions(padding = options.padding, maxCalls = if (how.allPaths) Long.MAX_VALUE else 1),
                 )
                 sent = Pair(result.calls, result.requests)
                 for (group in wanted) {
@@ -676,35 +725,15 @@ private suspend fun shieldedPrivate(
                     read += 1
                 }
             }
-            var assembled = 0
-            var failed = 0
             val memo = wallet.memo()
-            for (i in unspent) {
-                val position = wallet.state.coins[i].position
-                val group = position / groupSize
-                // A group read while filling leads only to the root of the height it was read at.
-                val held = wallet.groups[group] ?: continue
-                if (!(held.full || held.height == manifest.height)) continue
-                try {
-                    val slot = (position % groupSize).toInt()
-                    val record = held.record
-                    if (!record.copyOfRange(slot * nodeBytes, (slot + 1) * nodeBytes).contentEquals(Bytes.fromHex(wallet.state.coins[i].commitment, length = 32))) {
-                        throw WalletError("the group's slot does not hold the coin's commitment")
-                    }
-                    merklePath(hash, roots = roots, position = position, record = record, options = PathOptions(expectedRoot = expectedRoot, memo = memo, tree = wallet.tree))
-                    val coins = wallet.state.coins.toMutableList()
-                    coins[i] = coins[i].copy(pathHeight = manifest.height)
-                    wallet.state = wallet.state.copy(coins = coins.toList())
-                    assembled += 1
-                } catch (error: CancellationException) {
-                    throw error
-                } catch (error: Exception) {
-                    // Wrong cells or roots: the record is not kept, and the next scheduled read reads the group again.
-                    failed += 1
-                    if (held.height == manifest.height) wallet.groups = wallet.groups - group
-                    ctx.log("shielded path of position $position: ${errorMessage(error)}")
-                }
+            val tree = wallet.tree
+            val paths = assemblePaths(wallet.state.coins, groups = wallet.groups, unspent = unspent, height = manifest.height, log = ctx.log) { position, record ->
+                merklePath(hash, roots = roots, position = position, record = record, options = PathOptions(expectedRoot = expectedRoot, memo = memo, tree = tree))
             }
+            wallet.state = wallet.state.copy(coins = paths.coins)
+            wallet.groups = paths.groups
+            val assembled = paths.assembled
+            val failed = paths.failed
             note(
                 "${describeCalls(calls = sent.first, requests = sent.second)} reading $read group${if (read == 1) "" else "s"}; $assembled " +
                     "path${if (assembled == 1) "" else "s"} lead to the root of height ${manifest.height}" + (if (failed > 0) "; $failed failed their check" else ""),
@@ -723,6 +752,55 @@ private suspend fun shieldedPrivate(
         ),
         gained = gained, scanned = scanned, found = found,
     )
+}
+
+/** What `assemblePaths` left: the coins and the group records, and the paths assembled and the ones that failed. */
+internal class AssembledPaths(val coins: List<WalletCoin>, val groups: Map<Long, GroupRecord>, val assembled: Int, val failed: Int)
+
+/**
+ * The paths of the coins at `unspent` (indices in `coins`) through the group records held: a coin whose group's slot
+ * holds its commitment and whose path `check` takes (it throws when the path does not lead to the root) is at `height`.
+ */
+internal fun assemblePaths(
+    coins: List<WalletCoin>,
+    groups: Map<Long, GroupRecord>,
+    unspent: List<Int>,
+    height: Long,
+    log: (String) -> Unit,
+    check: (position: Long, record: ByteArray) -> Unit,
+): AssembledPaths {
+    val out = coins.toMutableList()
+    var held = groups
+    var assembled = 0
+    var failed = 0
+    for (i in unspent) {
+        val position = out[i].position
+        val group = position / groupSize
+        // A group read while filling leads only to the root of the height it was read at.
+        val record = held[group] ?: continue
+        if (!(record.full || record.height == height)) continue
+        try {
+            val slot = (position % groupSize).toInt()
+            if (!record.record.copyOfRange(slot * nodeBytes, (slot + 1) * nodeBytes).contentEquals(Bytes.fromHex(out[i].commitment, length = 32))) {
+                throw WalletError("the group's slot does not hold the coin's commitment")
+            }
+            check(position, record.record)
+            out[i] = out[i].copy(pathHeight = height)
+            assembled += 1
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            // Wrong cells or roots: the record is not kept, and the next scheduled read reads the group again. Every coin
+            // in it loses its height, as its path came from that record (spec 00105, B2).
+            failed += 1
+            if (record.height == height) {
+                held = held - group
+                for (j in out.indices) if (out[j].position / groupSize == group) out[j] = out[j].copy(pathHeight = null)
+            }
+            log("shielded path of position $position: ${errorMessage(error)}")
+        }
+    }
+    return AssembledPaths(coins = out.toList(), groups = held, assembled = assembled, failed = failed)
 }
 
 /**
@@ -816,6 +894,7 @@ internal suspend fun shieldedFiles(ctx: SyncContext, wallet: ShieldedWallet, tar
         apply(c, to = wallet.commitments).let { (bytes, hash) -> wallet.commitments = bytes; wallet.commitmentsHash = hash }
         apply(n, to = wallet.nullifiers).let { (bytes, hash) -> wallet.nullifiers = bytes; wallet.nullifiersHash = hash }
         if (p != null) apply(p, to = wallet.roots).let { (bytes, hash) -> wallet.roots = bytes; wallet.rootsHash = hash }
+        for ((name, read) in listOf("commitments" to c, "nullifiers" to n, "roots" to p)) if (read?.kind == TailRead.Kind.replace) wallet.replaced(name)
         // A commitments file read whole again is scanned again from its start.
         if (c.kind == TailRead.Kind.replace) wallet.state = wallet.state.copy(scanned = wallet.state.start.commitments)
         note(
@@ -845,20 +924,7 @@ internal suspend fun <T> optionalRead(body: suspend () -> T?): T? {
  */
 internal fun spendsSince(ctx: SyncContext, wallet: ShieldedWallet, from: Long): String {
     if (wallet.nullifiersHeld <= from) return "no new entries"
-    val range = wallet.nullifiers.copyOfRange(((from - wallet.state.start.nullifiers) * nullifierEntryBytes).toInt(), wallet.nullifiers.size)
-    var spent = 0
-    val coins = wallet.state.coins.toMutableList()
-    for (i in coins.indices) {
-        val matches = nullifierMatches(range, nullifier = Bytes.fromHex(coins[i].nullifier, length = 32), first = from)
-            .filter { !coins[i].spentEntries.contains(it) }
-        if (matches.isEmpty()) continue
-        if (coins[i].spentEntries.isEmpty()) spent += 1
-        var coin = coins[i].copy(spentEntries = coins[i].spentEntries + matches)
-        // A new matching entry puts the question of where it was spent again.
-        if (coin.spend == SpendPlace.notSpent) coin = coin.copy(spend = null)
-        coins[i] = coin.copy(cleanReads = emptyList())
-    }
-    wallet.state = wallet.state.copy(coins = coins.toList())
+    val spent = wallet.markSpent(from = from)
     val note = "${wallet.nullifiersHeld - from} new entries; $spent coin${if (spent == 1) "" else "s"} newly spent"
     ctx.log("shielded spends: ${wallet.nullifiersHeld - from} new nullifier entries, $spent coin${if (spent == 1) "" else "s"} newly spent")
     return note

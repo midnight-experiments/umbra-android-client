@@ -5,7 +5,22 @@
 //   (or at Config's proof server, below), handed back unsubmitted.
 // - `balanceUnsealedTransaction`: the page's proven, unbound transaction with its Dust fee paid by an intent of its own
 //   (the Rust library's `draftDappFee`), approved with what it does and costs, the fee intent proved, merged, bound and
-//   checked as well formed (contract proofs not verified, as the web wallet checks), handed back unsubmitted.
+//   checked as well formed (contract proofs not verified, as the web wallet checks), handed back unsubmitted. The Dust
+//   the transaction carries pays its part of the fee (spec 00105, Decision 6); when it pays all of it, there is no intent:
+//   nothing is proved or held, and the transaction is bound alone. A registration in it may let this wallet's NIGHT pay
+//   part of the fee: the draft and the check count it from the wallet's unspent NIGHT rows, and the library refuses at
+//   the draft, `InvalidRequest`, what the check would refuse (spec 00105, Decisions 10 and 11). The rows the draft
+//   counts are read first where the wallet lacks them (a block time a topic's frame did not give, a flag a row stored
+//   before did not keep; `withNightRows`); a read that fails refuses `InternalError`.
+//
+// Before either draft, every coin it spends and every Dust chain that can pay its fee is synced, however recent the last
+// sync, in the draft's own request of the wallet's line (`WalletModel.draftSynced`, Decision 8 of spec 00105); what is
+// still not synced after 3 syncs refuses the call, `InternalError`, counted, as the page is not told the positions of
+// the wallet's coins or the indexes of its Dust chains (`NotSynced.forPage`). A fee the Dust the transaction carries
+// pays whole takes no chain, so it is drafted first, with no sync, though a chain is not synced
+// (`draftDappBalanceBeforeSync`, as the web wallet's `draftBalance`); only a fee that takes a chain waits for the
+// syncs. A fee drafted again after its NIGHT rows are read counts the first draft's syncs against the same bound
+// (`draftConnectorDappFee`).
 // - The proofs are made where Config's Prover says, as a transfer's of the Send sheet (Decision 1): in the app, or at
 //   the proof server, where a transfer's are proved and bound (`ProofServer.prove`) and a fee intent's are proved and
 //   bound without sealing (`ProofServerRequests.unsealed`, which `sealDappBalance` takes). A failure there reaches the
@@ -14,7 +29,7 @@
 // - `submitTransaction`: to Config's node; a transaction this connection was not handed asks for an approval first.
 //   Plain `ws://` goes only to a local node, as for a transfer of the Send sheet (`plainTextRefusal`).
 //
-// What a transaction handed back spends stays held across Send and the connector: the coins and the Dust chain carry its
+// What a transaction handed back spends stays held across Send and the connector: the coins and the Dust chains carry its
 // hash and it is kept with the transfers (verdict `returned`, the page's origin), so neither Send nor another call
 // offers them again until a sync sees them spent or the chain can no longer take it; a node's refusal of its submission
 // does not free them, since the page keeps the bytes. A draft refused or failed holds nothing: the calls that build a
@@ -38,7 +53,7 @@ import umbra.wallet.ConnectorErrorCode
 import umbra.wallet.DraftedDappBalance
 import umbra.wallet.DraftedTransfer
 import umbra.wallet.NodeConnection
-import umbra.wallet.NodeRefusal
+import umbra.wallet.NotSynced
 import umbra.wallet.PageValue
 import umbra.wallet.ProvingState
 import umbra.wallet.SentBlock
@@ -49,13 +64,16 @@ import umbra.wallet.UnprovedTransaction
 import umbra.wallet.connectorError
 import umbra.wallet.connectorReason
 import umbra.wallet.currentMilliseconds
+import umbra.wallet.dappBalanceRequestText
+import umbra.wallet.dappDustText
+import umbra.wallet.dappFeeText
 import umbra.wallet.isoString
+import umbra.wallet.submissionRefused
 import umbra.wallet.submitTransaction
+import umbra.wallet.draftConnectorDappFee
 import umbra.wallet.withNode
 import uniffi.ps_client.SealedBalance
 import uniffi.ps_client.TransferRequest
-import uniffi.ps_client.checkDappBalance
-import uniffi.ps_client.sealDappBalance
 import uniffi.ps_client.transactionHash
 
 /** One shielded output, built, proved and its fee paid, returned unsubmitted after an approval. */
@@ -105,9 +123,11 @@ suspend fun DappSession.makeTransfer(call: ConnectorCall, document: ConnectorDoc
         syncedView()
         val request = TransferRequest(tokenType = typeBytes, amount = amount, to = to)
         val draft: DraftedTransfer = try {
-            app.model.inLine(dropped = { it.clear() }) { w -> w.draft(request, now = (w.transferNow() / 1000).toULong()) }
+            app.model.draftSynced(request, dropped = { it.clear() }) { w -> w.draft(request, now = (w.transferNow() / 1000).toULong()) }
         } catch (e: CancellationException) {
             throw e
+        } catch (e: NotSynced) {
+            throw ConnectorError(ConnectorErrorCode.internalError, "the coins this transfer uses could not be synced: ${e.forPage}")
         } catch (e: Exception) {
             val reason = clause(connectorReason(e))
             // The coin choice's words, as the web wallet's `checkTransfer` reads them.
@@ -156,7 +176,7 @@ suspend fun DappSession.makeTransfer(call: ConnectorCall, document: ConnectorDoc
             }
             val record = SentTransfer(
                 hash = hash, at = isoString(milliseconds = currentMilliseconds()), type = type.lowercase(), amount = amount, to = to,
-                fee = r.fee, feeChain = r.feeChain.toLong(), goodUntil = isoString(milliseconds = limit.toLong() * 1000),
+                fee = r.fee, feeChains = r.feeChains.map { it.chain.toLong() }, goodUntil = isoString(milliseconds = limit.toLong() * 1000),
                 status = SentStatus.returned, positions = r.inputs.map { it.position.toLong() }, change = r.change, dapp = document.origin,
             )
             hold(record, mine = mine)
@@ -189,36 +209,49 @@ suspend fun DappSession.balanceUnsealedTransaction(call: ConnectorCall, document
         val mine = epoch
         refuseWhileSending()
         syncedView()
-        val draft: DraftedDappBalance = try {
-            app.model.inLine(dropped = { it.clear() }) { w -> w.draftDappBalance(bytes, now = (w.transferNow() / 1000).toULong()) }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            throw connectorError(e)
-        }
+        // First with the wallet as it is: when its Dust is not synced, only a fee the Dust the transaction carries pays
+        // whole, which takes no chain; any other fee is drafted again after the syncs for the Dust's paths. Those syncs
+        // may read new ledger parameters: refused after them, the fee is priced once more against the carried Dust alone
+        // before the refusal stands. The NIGHT rows a fee allowance counts are read before, and once more after a refusal
+        // above what they generated; the syncs of every draft count against the one bound.
+        val draft: DraftedDappBalance = draftConnectorDappFee(
+            beforeSync = {
+                app.model.inLine(dropped = { it?.clear() }) { w -> w.draftDappBalanceBeforeSync(bytes, now = (w.transferNow() / 1000).toULong()) }
+            },
+            synced = { after ->
+                app.model.draftSyncedCounting(null, after = after, dropped = { it.getOrNull()?.clear() }) { w ->
+                    try {
+                        Result.success(w.draftDappBalance(bytes, now = (w.transferNow() / 1000).toULong()))
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Result.failure(e)
+                    }
+                }
+            },
+            read = { since, catchUp -> app.model.readNightRows(bytes, since = since, catchUp = catchUp) },
+        )
         try {
             stillCurrent(mine)
             val r = draft.review
             approve(
                 document, "Balance a transaction",
-                listOf("${document.origin} asks this wallet to pay the fee of a transaction it built, and to hand it back unsubmitted.") +
+                listOf(dappBalanceRequestText(origin = document.origin, review = r)) +
                     r.deploys.map { "Deploys the contract $it." } +
                     r.calls.map { "Calls ${entryPointText(it.entryPoint)} on the contract ${it.address}." } +
-                    listOf("The fee is ${dappDustText(r.fee)} DUST, paid from this wallet. No other token leaves this wallet or comes back to it."),
+                    listOf("${dappFeeText(r)} No other token leaves this wallet or comes back to it."),
             )
             stillCurrent(mine)
-            val (provedFee, _) = proveForDapp(draft, label = "the fee of a dApp's transaction", proofs = 1, mine = mine, prover = prover)
-            val network = draft.network
-            val parameters = draft.ledgerParameters
-            val fee = r.fee
+            // Nothing to prove when the Dust the transaction carries pays the whole fee: the transaction is sealed alone.
+            val provedFee = if (draft.proves) {
+                proveForDapp(draft, label = "the fee of a dApp's transaction", proofs = r.feeChains.size, mine = mine, prover = prover).first
+            } else {
+                null
+            }
             val sealed: SealedBalance = try {
-                val sealed = withContext(Dispatchers.Default) {
-                    sealDappBalance(transaction = bytes, provedFee = provedFee, fee = fee, networkId = network, ledgerParameters = parameters)
-                }
+                val sealed = withContext(Dispatchers.Default) { draft.seal(provedFee = provedFee) }
                 val now = (app.model.inLine { it.transferNow() } / 1000).toULong()
-                withContext(Dispatchers.Default) {
-                    checkDappBalance(proved = sealed.transaction, networkId = network, ledgerParameters = parameters, now = now)
-                }
+                withContext(Dispatchers.Default) { draft.check(sealed, now = now) }
                 sealed
             } catch (e: CancellationException) {
                 throw e
@@ -226,11 +259,12 @@ suspend fun DappSession.balanceUnsealedTransaction(call: ConnectorCall, document
                 throw connectorError(e)
             }
             stillCurrent(mine)
-            // Held until the earlier of the Dust spend's limit and the transaction's first time to live.
+            // Held until the earlier of the Dust spends' limit and the transaction's first time to live; a fee the Dust the
+            // transaction carries pays holds no chain, and the record keeps none.
             val goodUntil = minOf(r.goodUntil, sealed.earliestTtl)
             val record = SentTransfer(
                 hash = sealed.hash, at = isoString(milliseconds = currentMilliseconds()), kind = "fee", type = "", amount = "0",
-                to = document.origin, fee = r.fee, feeChain = r.feeChain.toLong(), goodUntil = isoString(milliseconds = goodUntil.toLong() * 1000),
+                to = document.origin, fee = r.fee, feeChains = r.feeChains.map { it.chain.toLong() }, goodUntil = isoString(milliseconds = goodUntil.toLong() * 1000),
                 status = SentStatus.returned, positions = emptyList(), change = null, dapp = document.origin,
             )
             hold(record, mine = mine)
@@ -300,10 +334,9 @@ suspend fun DappSession.submitTransaction(call: ConnectorCall, document: Connect
     } catch (e: Exception) {
         // A refusal leaves what the transaction holds held, as the web wallet does: the page still has the bytes and may
         // submit them again, so its coins are free only once a sync sees them spent or the chain can no longer take it.
+        // A failed lookup of its block, or no block in time, is taken by its type before its words: not a refusal.
         val reason = clause(connectorReason(e))
-        if (e is NodeRefusal || Regex("reports the transaction as (invalid|dropped|usurped)").containsMatchIn(reason)) {
-            throw ConnectorError(ConnectorErrorCode.invalidRequest, reason)
-        }
+        if (submissionRefused(e)) throw ConnectorError(ConnectorErrorCode.invalidRequest, reason)
         throw ConnectorError(ConnectorErrorCode.internalError, reason)
     }
 }
@@ -370,7 +403,7 @@ private fun clearAside(draft: UnprovedTransaction) {
 }
 
 /**
- * Holds what a transaction handed back spends: its record kept, then its coins and Dust chain marked with its hash (in
+ * Holds what a transaction handed back spends: its record kept, then its coins and Dust chains marked with its hash (in
  * that order: marks that no record names would stay until a Full Sync). Nothing is held for a document that ended while
  * this waited on the wallet's queue. One that ends between the hold and the reply keeps it held until the
  * transaction's limit, as one never submitted.
@@ -383,7 +416,7 @@ private suspend fun DappSession.hold(record: SentTransfer, mine: Int) {
         app.model.inLine { w ->
             if (life.ended) throw ConnectorError(ConnectorErrorCode.disconnected, DappSession.moved)
             w.record(record)
-            w.markSent(record.hash, positions = record.positions, outputs = emptyList(), chain = record.feeChain)
+            w.markSent(record.hash, positions = record.positions, outputs = emptyList(), chains = record.feeChains ?: emptyList())
         }
     } catch (e: CancellationException) {
         throw e
@@ -458,15 +491,6 @@ fun transactionHex(text: String): ByteArray? {
     val digits = if (text.startsWith("0x")) text.drop(2) else text
     if (digits.isEmpty() || digits.length % 2 != 0 || !digits.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) return null
     return runCatching { Bytes.fromHex(digits.lowercase()) }.getOrNull()
-}
-
-/** Specks as DUST, as the web wallet's connector writes a fee: up to 15 decimals, the zeros at the end cut. */
-fun dappDustText(specks: String): String {
-    if (specks.isEmpty() || !specks.all { it in '0'..'9' }) return "0"
-    val padded = "0".repeat(maxOf(0, 16 - specks.length)) + specks
-    val whole = padded.dropLast(15).trimStart('0')
-    val fraction = padded.takeLast(15).trimEnd('0')
-    return (whole.ifEmpty { "0" }) + (if (fraction.isEmpty()) "" else ".$fraction")
 }
 
 /** The node's submission, reached under a name of its own (the session's method has the same name). */

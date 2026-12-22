@@ -1,19 +1,31 @@
 // What the Android screens keep of a secret, as screen tests on the JVM (no iOS counterpart: the iOS app gets these from
 // its secure text field and its scene): Restore's field masked at each opening, the window's secure flag set while the
 // field holds words and cleared once it is emptied, its text gone when the activity is made again (it is never saved in
-// the activity's state), Paste taking the words off the clipboard, and the cover over the screens whenever the activity
-// is not resumed. No wallet is opened; the words typed are made up.
+// the activity's state), Paste taking the words off the clipboard (the field's own paste too, and Copy and Cut copying the
+// words as a secret: spec 00105, E1), and the cover over the screens whenever the activity is not resumed. No wallet is
+// opened; the words typed are made up.
 
 package umbra.app
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getAllSemanticsNodes
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.SemanticsNodeInteraction
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.longClick
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextInputSelection
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.text.TextRange
 import androidx.lifecycle.Lifecycle
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -86,6 +98,93 @@ class PrivacyUITests : WalletUITest() {
         assertTrue(windowSecure())
         tapEye(expectHidden = false)
         assertEquals(madeUpWords, wordsField().value)
+        el("back").tap()
+        assertFalse(windowSecure())
+    }
+
+    /** Restore's field, hidden or shown, as Compose's test rule acts on it. */
+    private fun wordsNode(): SemanticsNodeInteraction = compose.onAllNodes(hasTestTag("mnemonic-field"))[0]
+
+    /** The clipboard's text and whether it is marked sensitive: what a copy of the words left there. */
+    private fun clipboardText(): Pair<String?, Boolean> {
+        val clip = clipboard.primaryClip ?: return null to false
+        val text = if (clip.itemCount > 0) clip.getItemAt(0).text?.toString() else null
+        return text to (clip.description.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE) == true)
+    }
+
+    /**
+     * Spec 00105, E1: the field's own paste (its menu's Paste, which Compose's paste action stands for) and a keyboard's
+     * paste (the clipboard's text handed over as typed text) take the words off the clipboard, as the Paste button does,
+     * hidden and shown, over a selection too; Copy and Cut in the shown field copy the words as the app copies a secret
+     * (marked sensitive); other text on the clipboard is left alone when nothing of it is pasted (the field's menu asks
+     * whether there is text without reading it). Ctrl+V takes the menu's paste in Compose; under Robolectric its key event
+     * reaches the field as a typed "v", so it is not tested here.
+     */
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun testTheFieldsOwnPasteTakesTheClipboard() {
+        launch(fixture = false)
+        assertTrue(el("restore-wallet").waitForExistence(20.0))
+        el("restore-wallet").tap()
+        assertTrue(wordsField().waitForExistence(5.0))
+        assertTrue("hidden at the opening", wordsHidden())
+        // Other text on the clipboard and nothing pasted: a long press, which opens the field's menu, leaves it.
+        clipboard.setPrimaryClip(ClipData.newPlainText("", "other text"))
+        wordsNode().performTouchInput { longClick() }
+        compose.waitForIdle()
+        assertEquals("other text left alone", "other text", clipboardText().first)
+
+        // The menu's Paste, hidden.
+        clipboard.setPrimaryClip(ClipData.newPlainText("", madeUpWords))
+        wordsNode().performSemanticsAction(SemanticsActions.PasteText)
+        compose.waitForIdle()
+        assertTrue("the paste reached the field", (hiddenWordsField().value ?: "").isNotEmpty())
+        assertFalse("the field's paste emptied the clipboard (hidden)", clipboardHasText())
+        assertTrue(windowSecure())
+        tapEye(expectHidden = false)
+        assertEquals(madeUpWords, wordsField().value)
+        record("privacy.txt", "menu paste, hidden\tthe clipboard ${if (clipboardHasText()) "still holds text" else "empty"}")
+
+        // The menu's Paste over a selection, shown: the selected word replaced, the clipboard emptied.
+        wordsNode().performTextInputSelection(TextRange(0, "maple".length))
+        clipboard.setPrimaryClip(ClipData.newPlainText("", "oak"))
+        wordsNode().performSemanticsAction(SemanticsActions.PasteText)
+        compose.waitForIdle()
+        val replaced = "oak" + madeUpWords.removePrefix("maple")
+        assertEquals(replaced, wordsField().value)
+        assertFalse("the field's paste emptied the clipboard (shown)", clipboardHasText())
+
+        // Copy and Cut, shown: the words on the clipboard as a secret.
+        wordsNode().performTextInputSelection(TextRange(0, replaced.length))
+        wordsNode().performSemanticsAction(SemanticsActions.CopyText)
+        compose.waitForIdle()
+        assertEquals("copied, marked sensitive", replaced to true, clipboardText())
+        wordsNode().performTextInputSelection(TextRange(0, "oak ".length))
+        wordsNode().performSemanticsAction(SemanticsActions.CutText)
+        compose.waitForIdle()
+        assertEquals(madeUpWords.removePrefix("maple "), wordsField().value)
+        assertEquals("cut, marked sensitive", "oak " to true, clipboardText())
+        record("privacy.txt", "copy and cut, shown\tsensitive ${clipboardText().second}")
+
+        // A keyboard's paste, hidden: the clipboard's text handed to the field as typed text (Compose's text input
+        // stands for it), then taken off the clipboard. Text typed that is not the clipboard's leaves it.
+        el("back").tap()
+        el("restore-wallet").tap()
+        assertTrue(wordsHidden())
+        clipboard.setPrimaryClip(ClipData.newPlainText("", madeUpWords))
+        wordsNode().performTextInput(madeUpWords)
+        compose.waitForIdle()
+        assertFalse("a keyboard's paste emptied the clipboard", clipboardHasText())
+        tapEye(expectHidden = false)
+        assertEquals(madeUpWords, wordsField().value)
+        clipboard.setPrimaryClip(ClipData.newPlainText("", "other text"))
+        wordsNode().performTextInputSelection(TextRange(madeUpWords.length))
+        wordsNode().performTextInput(" oak")
+        compose.waitForIdle()
+        assertEquals("$madeUpWords oak", wordsField().value)
+        assertEquals("other text left alone", "other text", clipboardText().first)
+        record("privacy.txt", "keyboard paste, hidden\tthe clipboard ${if (clipboardHasText()) "still holds text" else "empty"}")
+        clipboard.clearPrimaryClip()
         el("back").tap()
         assertFalse(windowSecure())
     }

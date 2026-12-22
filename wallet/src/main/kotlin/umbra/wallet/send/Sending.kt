@@ -29,6 +29,7 @@
 
 package umbra.wallet
 
+import java.net.URI
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import kotlin.time.Duration.Companion.seconds
@@ -89,6 +90,18 @@ fun expiredReason(verdict: String): String? {
     return expiredCodes[code]
 }
 
+/**
+ * Whether a submission that threw was refused: the node's refusal, or a status that drops the transaction (`invalid`,
+ * `dropped`, `usurped`). Nothing was spent then, so what it marked is freed. A submission whose outcome is not known
+ * (`SubmissionUnknown`: no block in time, a failed lookup of its block) is taken by its type first, whatever its words.
+ */
+fun submissionRefused(error: Throwable): Boolean {
+    if (error is SubmissionUnknown) return false
+    if (error is NodeRefusal) return true
+    val words = (error as? WalletError)?.message ?: error.toString()
+    return Regex("reports the transaction as (invalid|dropped|usurped)").containsMatchIn(words)
+}
+
 /** Whether the node did not answer in time (`withNode`). */
 private class Silence {
     private val lock = ReentrantLock()
@@ -114,15 +127,21 @@ private class Silence {
  * Opens a connection to the node at `url`, runs `body` with it, and closes it. When the node gives no answer within
  * `answerWithin` seconds (the opening included), the connection is closed, which fails the call waiting, and this
  * throws "the node at … did not answer in N s". `body` is handed a function that stops the time (a submission's first
- * status), after which the node takes as long as it takes.
+ * status), after which the node takes as long as it takes (a submission's own deadline then bounds it). `socket` makes
+ * the WebSocket (OkHttp's by default; a test's stand-in).
  */
-suspend fun <T> withNode(url: String, answerWithin: Double, body: suspend (node: NodeConnection, answered: () -> Unit) -> T): T {
+suspend fun <T> withNode(
+    url: String,
+    answerWithin: Double,
+    socket: (URI) -> TopicSocket = { OkHttpTopicSocket(url = it) },
+    body: suspend (node: NodeConnection, answered: () -> Unit) -> T,
+): T {
     val seconds = answerWithin
     val silence = Silence()
     val words = "the node at $url did not answer in ${seconds.toInt()} s"
     val started = monotonicMilliseconds()
     // `open` says "did not answer" itself when its time is up.
-    val node = NodeConnection.open(url, timeoutSeconds = seconds)
+    val node = NodeConnection.open(url, timeoutSeconds = seconds, socket = socket)
     val left = maxOf(0.5, seconds - (monotonicMilliseconds() - started) / 1000)
     return coroutineScope {
         val timer = launch {

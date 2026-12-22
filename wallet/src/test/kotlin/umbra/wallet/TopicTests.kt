@@ -21,6 +21,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -28,9 +29,16 @@ import org.junit.Test
 import umbra.client.Bytes
 import umbra.client.Failure
 import umbra.client.JSONValue
+import umbra.client.Manifest
+import umbra.client.SyncModule
 import umbra.client.Vectors
+import umbra.client.assertThrowsError
 import umbra.client.commitmentEntryBytes
+import umbra.client.fileEtag
+import umbra.client.parseManifest
 import umbra.client.unwrap
+import umbra.client.writeManifest
+import uniffi.ps_client.TransferRequest
 import uniffi.ps_client.WalletKeys
 
 class TopicTests {
@@ -48,7 +56,14 @@ class TopicTests {
      * finds entries of the chain; else the BIP-39 test phrase, whose scan finds none. `delay`: blocks before a private
      * read.
      */
-    private fun wallet(module: StandInShielded, at: Long, finds: Boolean = false, delay: Long = 0, storage: Storage = MemoryStorage()): Wallet {
+    private fun wallet(
+        module: StandInShielded,
+        at: Long,
+        finds: Boolean = false,
+        delay: Long = 0,
+        storage: Storage = MemoryStorage(),
+        transport: HTTPTransport? = null,
+    ): Wallet {
         val keys = if (finds) {
             val scan = Vectors.json("commitments-file/scan.json")
             val a = unwrap(scan["wallets"]?.array?.firstOrNull { it["name"]?.string == "A" })
@@ -60,7 +75,7 @@ class TopicTests {
             dust = false, readDelay = delay, sync = SyncOptions(expectedGenesis = StandInShielded.genesis, heightAheadSeconds = 0.02),
         )
         val wallet = Wallet.withKeys(
-            server = "http://stand-in", keys = keys, options = options, storage = storage, transport = module.transport,
+            server = "http://stand-in", keys = keys, options = options, storage = storage, transport = transport ?: module.transport,
             scanner = CoreScanner(threads = 2),
         )
         assertNull(wallet.dust)
@@ -223,6 +238,78 @@ class TopicTests {
     }
 
     /**
+     * A wallet whose scan finds coins at the server's 5, its delay 3 blocks: a frame of 1005, a height no server reached,
+     * is a gap; the update it asks for is refused at 1005 and reads every file as of 5. Neither the frame's height nor the
+     * refused target counts as seen, so what was found waits for its delay (spec 00105, B1).
+     */
+    @Test
+    fun testAFrameOfAHeightNoServerReachedDoesNotHastenThePrivateRead(): Unit = runBlocking {
+        val module = StandInShielded(height = 5)
+        val wallet = wallet(module, at = 2, finds = true, delay = 3)
+        wallet.filesAt = FilesAt(2, null)
+        val follow = wallet.follow()
+        val owner = TopicOwner(wallet, follow, this)
+        val loop = launch { owner.run(tailReadSeconds = 5.0) }
+        val socket = follow(owner)
+        socket.yield(TopicSocketEvent.message(frame(module, 1005)))
+        until("the files at the server's height") { owner.filesAt == 5L }
+        sleep(0.3)
+        val lines = module.lines()
+        assertTrue(lines.joinToString("\n"), lines.any { it.startsWith("shielded/1005/file/") && it.endsWith(" 409") })
+        assertFalse("no private read: ${lines.joinToString("\n")}", lines.any { it.endsWith("/manifest 200") })
+        assertEquals(listOf(6L, 8L, 9L), owner.pending)
+        assertEquals(5L, owner.heightSeen)
+        assertEquals(3L, owner.readIn)
+        owner.stop()
+        loop.join()
+        until("no work running") { !owner.busy }
+    }
+
+    /**
+     * A sync whose shielded half read privately at 5 and whose Dust half's private read was refused `410` (the target
+     * moves to 7): both halves read their files as of 7, and the shielded half reads privately again at 7, so it ends at
+     * the height its files are at (spec 00105, B3, Decision 2). Dust, answered `404` from then on, is left out.
+     */
+    @Test
+    fun testATargetMovedAfterAHalfsPrivateReadReadsThatHalfAgain(): Unit = runBlocking {
+        val module = StandInShielded(height = 5)
+        var refused by Guarded(false)
+        val transport = RoutedTransport(module) { request ->
+            val path = request.url.path
+            if (!path.startsWith("/dust/")) return@RoutedTransport null
+            if (refused) return@RoutedTransport StandInUnshielded.notFound(path)
+            if (path.endsWith("/manifest")) {
+                refused = true
+                module.height = 7
+                val body = "{\"code\":\"height-gone\",\"message\":\"refused by the stand-in\",\"latest\":7,\"manifest\":\"/dust/7/manifest\"}"
+                return@RoutedTransport HTTPResponse(
+                    status = 410, headers = mapOf("content-type" to "application/json", "x-umbra-height" to "7"), body = body.toByteArray(Charsets.UTF_8),
+                )
+            }
+            HTTPResponse(status = 416, headers = mapOf("content-range" to "bytes */0", "x-umbra-height" to module.height.toString()), body = ByteArray(0))
+        }
+        val options = WalletOptions(sync = SyncOptions(expectedGenesis = StandInShielded.genesis, heightAheadSeconds = 0.02))
+        val wallet = Wallet.withKeys(
+            server = "http://stand-in", keys = keysFromSecret(followPhrase), options = options, storage = MemoryStorage(), transport = transport,
+            scanner = CoreScanner(threads = 2),
+        )
+        assertNotNull(wallet.dust)
+        val w = wallet.shielded
+        w.commitments = module.file("commitments", 2)
+        w.nullifiers = module.file("nullifiers", 2)
+        w.state = w.state.copy(genesis = StandInShielded.genesis, manifest = module.manifest(2), scanned = w.commitmentsHeld, filesHeight = 2)
+        val report = wallet.sync()
+        assertNull(report.error ?: "", report.error)
+        val paths = transport.paths
+        assertTrue(paths.joinToString("\n"), paths.contains("/shielded/5/manifest"))
+        assertTrue(paths.joinToString("\n"), paths.contains("/dust/5/manifest"))
+        assertTrue("a second private read at the new target: ${paths.joinToString("\n")}", paths.contains("/shielded/7/manifest"))
+        assertEquals("the shielded half at the height its files are at", 7L, w.state.manifest?.height)
+        assertEquals(7L, w.state.filesHeight)
+        assertArrayEquals(module.file("commitments", 7), w.commitments)
+    }
+
+    /**
      * A target height that left the server's window (`410 height-gone`): the update moves to the latest height the
      * refusal names and reads every file as of it.
      */
@@ -380,6 +467,8 @@ class TopicTests {
         val lastOutcome: SocketOutcome? get() = follow.socketView.log.lastOrNull()?.messages?.firstOrNull()?.outcome
         val frames: Long get() = follow.socketView.frames
         val reportKinds: List<String> get() = wallet.reports.map { it.kind }
+        val heightSeen: Long? get() = wallet.heightSeen
+        val readIn: Long? get() = wallet.readIn
         fun stop() = follow.stop()
     }
 
@@ -625,6 +714,164 @@ class TopicTests {
         wallet.stopFollowing()
         assertArrayEquals(module.file("commitments", 4), storage.read(key))
         assertEquals("nothing sent", 0, module.count)
+    }
+
+    /**
+     * The ledger parameters read at one sync, then answered `503` at the next: the wallet holds none after it, so a
+     * draft refuses and a transfer syncs first (spec 00105, B4).
+     */
+    @Test
+    fun testAFailedParameterReadLeavesNoParameters(): Unit = runBlocking {
+        val module = StandInShielded(height = 5)
+        var reads by Guarded(0)
+        val transport = RoutedTransport(module) { request ->
+            if (request.url.path != "/chain/parameters") return@RoutedTransport null
+            reads += 1
+            if (reads == 1) {
+                HTTPResponse(
+                    status = 200, headers = mapOf("content-type" to "application/json"),
+                    body = "{\"parameters\":\"00\",\"shieldedRootTtl\":3600}".toByteArray(Charsets.UTF_8),
+                )
+            } else {
+                HTTPResponse(
+                    status = 503, headers = mapOf("content-type" to "application/json"),
+                    body = "{\"error\":{\"code\":\"unavailable\",\"message\":\"the node is not reachable\"}}".toByteArray(Charsets.UTF_8),
+                )
+            }
+        }
+        val wallet = wallet(module, at = 2, transport = transport)
+        wallet.sync()
+        assertEquals("00", wallet.parameters?.get("parameters")?.string)
+        module.height = 6
+        val second = wallet.sync()
+        assertNull("a note, not the sync's error", second.error)
+        assertEquals(2, reads)
+        assertNull("none held after the failed read", wallet.parameters)
+        val error = assertThrowsError<WalletError>("a draft without parameters") {
+            wallet.transferInputs(TransferRequest(tokenType = ByteArray(32), amount = "1", to = "x"), now = 0uL)
+        }
+        assertEquals("the server gave no ledger parameters: the fee cannot be priced", errorMessage(error))
+    }
+
+    /**
+     * A private read that fails (the stand-in serves no masks) is not made again before a new height arrives: the
+     * follower runs a due read at once, and would otherwise send them back to back. At the next height it is made once
+     * more (spec 00105, B6).
+     */
+    @Test
+    fun testAPrivateReadThatFailedWaitsForANewHeight(): Unit = runBlocking {
+        val module = StandInShielded(height = 2)
+        val wallet = wallet(module, at = 2, finds = true, delay = 0)
+        wallet.filesAt = FilesAt(2, null)
+        val follow = wallet.follow()
+        val owner = TopicOwner(wallet, follow, this)
+        val loop = launch { owner.run(tailReadSeconds = 5.0) }
+        val socket = follow(owner)
+        for (h in listOf(3L, 4L)) {
+            module.height = h
+            socket.yield(TopicSocketEvent.message(frame(module, h)))
+            until("the private read at $h") { privateRead(module.lines(), at = h) }
+            sleep(0.5)
+            val lines = module.lines()
+            assertEquals(lines.joinToString("\n"), 1, lines.count { it == "shielded/$h/manifest 200" })
+            assertEquals("the read waits for a new height", 1L, owner.readIn)
+        }
+        owner.stop()
+        loop.join()
+        until("no work running") { !owner.busy }
+    }
+
+    /**
+     * A pass that fails before its private read (the store full: the files' save refused) is not run again before a new
+     * height arrives either: one update a height, not updates back to back (spec 00105, B6).
+     */
+    @Test
+    fun testAPassThatFailedBeforeItsPrivateReadWaitsForANewHeight(): Unit = runBlocking {
+        val module = StandInShielded(height = 2)
+        val storage = FailingStorage()
+        val wallet = wallet(module, at = 2, finds = true, delay = 0, storage = storage)
+        wallet.filesAt = FilesAt(2, null)
+        storage.failingSuffix = "/commitments"
+        val follow = wallet.follow()
+        val owner = TopicOwner(wallet, follow, this)
+        val loop = launch { owner.run(tailReadSeconds = 5.0) }
+        val socket = follow(owner)
+        for ((i, h) in listOf(3L, 4L).withIndex()) {
+            module.height = h
+            socket.yield(TopicSocketEvent.message(frame(module, h)))
+            until("the update at $h") { owner.reportKinds.count { it == "update" } > i }
+            sleep(0.5)
+            assertEquals("one update at $h", i + 1, owner.reportKinds.count { it == "update" })
+        }
+        val lines = module.lines()
+        assertFalse("no private read: ${lines.joinToString("\n")}", lines.any { it.endsWith("/manifest 200") })
+        owner.stop()
+        loop.join()
+        until("no work running") { !owner.busy }
+    }
+
+    /**
+     * A stored commitments file and a stored Dust map, each with one byte changed: an update at the files' height reads
+     * each whole again in place of the copy, of the same length, and saves it, so the next launch loads the repaired
+     * files (spec 00105, B7).
+     */
+    @Test
+    fun testARepairOfTheSameLengthIsSaved(): Unit = runBlocking {
+        val module = StandInShielded(height = 5)
+        val era = 0L
+        val map = ByteArray(4 * 6) { (it * 37 + 11).toByte() }
+        val mapTag = fileEtag(genesis = StandInShielded.genesis, era = era, module = SyncModule.dust.rawValue, name = "first-coins", bytes = map)
+        val example = parseManifest(SyncModule.dust, Vectors.text("manifest/dust-mainnet.json"))
+        val dustManifest = Manifest(
+            module = SyncModule.dust, format = example.format, genesis = StandInShielded.genesis, height = 5, blockHash = example.blockHash,
+            blockTime = example.blockTime, oldestHeight = 5, globalTtl = example.globalTtl, eraFirstHeight = era,
+            parameters = example.parameters, profile = example.profile,
+            names = example.names.mapValues { (_, entry) -> entry.copy(changed = entry.changed?.map { row -> row.map { 5L } }) },
+        )
+        val transport = RoutedTransport(module) { request ->
+            val path = request.url.path
+            if (!path.startsWith("/dust/")) return@RoutedTransport null
+            val headers = linkedMapOf("x-umbra-height" to "5")
+            if (path == "/dust/5/manifest") {
+                headers["content-type"] = "application/json"
+                return@RoutedTransport HTTPResponse(status = 200, headers = headers.toMap(), body = writeManifest(dustManifest).toByteArray(Charsets.UTF_8))
+            }
+            val from = request.headers["Range"]?.removePrefix("bytes=")?.removeSuffix("-")?.toIntOrNull()
+            if (path != "/dust/5/file/first-coins" || from == null) {
+                headers["content-range"] = "bytes */0"
+                return@RoutedTransport HTTPResponse(status = 416, headers = headers.toMap(), body = ByteArray(0))
+            }
+            headers["etag"] = "\"$mapTag\""
+            if (from >= map.size) {
+                headers["content-range"] = "bytes */${map.size}"
+                return@RoutedTransport HTTPResponse(status = 416, headers = headers.toMap(), body = ByteArray(0))
+            }
+            headers["content-range"] = "bytes $from-${map.size - 1}/${map.size}"
+            HTTPResponse(status = 206, headers = headers.toMap(), body = map.copyOfRange(from, map.size))
+        }
+        val options = WalletOptions(sync = SyncOptions(expectedGenesis = StandInShielded.genesis))
+        val storage = MemoryStorage()
+        val keys = keysFromSecret(followPhrase)
+        val wallet = Wallet.withKeys(
+            server = "http://stand-in", keys = keys, options = options, storage = storage, transport = transport, scanner = CoreScanner(threads = 2),
+        )
+        val w = wallet.shielded
+        w.commitments = module.file("commitments", 5).also { it[40] = (it[40].toInt() xor 0xff).toByte() }
+        w.nullifiers = module.file("nullifiers", 5)
+        w.state = w.state.copy(genesis = StandInShielded.genesis, manifest = module.manifest(5), scanned = w.commitmentsHeld, filesHeight = 5)
+        val d = unwrap(wallet.dust)
+        d.map = map.copyOf().also { it[5] = (it[5].toInt() xor 0xff).toByte() }
+        d.state = d.state.copy(genesis = StandInShielded.genesis, eraFirstHeight = era, scanned = d.mapHeld, filesHeight = 5)
+        wallet.saveFiles()
+        wallet.see(5)
+
+        wallet.update(readFiles = true, height = 5)
+        assertNull(wallet.lastUpdate?.error ?: "", wallet.lastUpdate?.error)
+        assertArrayEquals("repaired in memory", module.file("commitments", 5), w.commitments)
+        assertArrayEquals(map, d.map)
+        val reopened = Wallet.withKeys(server = "http://stand-in", keys = keys, options = options, storage = storage, transport = transport)
+        assertArrayEquals("the repaired commitments saved", module.file("commitments", 5), reopened.shielded.commitments)
+        assertArrayEquals("the repaired map saved", map, reopened.dust?.map)
     }
 }
 

@@ -5,7 +5,7 @@
 // unshielded transfer, its outputs, and the change, and what the wallet found since (its coins or outputs seen spent,
 // or freed when the chain could no longer take it). A transaction built for a dApp shows the page's origin and the
 // verdict "returned" until the page has the wallet submit it; the fee of a dApp's own transaction shows its fee and the
-// Dust chain it holds (spec 00104, Part 4).
+// Dust chains it holds (spec 00104, Part 4; several since spec 00105, F1).
 //
 // Ported from the iOS wallet's App/UmbraWalletApp/Views/TransfersSection.swift.
 
@@ -89,7 +89,10 @@ private fun row(t: SentTransfer, i: Int) {
         PairRow(name = "Fee", value = "${dust(t.fee)} DUST")
         PairRow(name = "Height", value = t.height?.let { int(it) } ?: "none")
         if (t.isFee) {
-            PairRow(name = "Dust chain it holds", value = t.feeChain?.toString() ?: "none")
+            PairRow(
+                name = if ((t.feeChains?.size ?: 0) > 1) "Dust chains it holds" else "Dust chain it holds",
+                value = t.feeChains?.takeIf { it.isNotEmpty() }?.joinToString(", ") ?: "none",
+            )
         } else if (t.isUnshielded) {
             PairRow(
                 name = "Outputs it spends",
@@ -132,9 +135,14 @@ private fun shortOutput(key: String): String {
 
 private fun settledText(t: SentTransfer): String? {
     if (t.isFee) {
-        return if (t.settled == "expired") "Not seen paid before the chain stopped taking it: its Dust chain is free again."
+        // A fee the Dust its transaction carries pays whole takes no chain of this wallet (spec 00105, Decision 6).
+        if (t.feeChains.isNullOrEmpty()) {
+            return if (t.status == SentStatus.refused) null else "The Dust the transaction carries pays its fee: no Dust chain of this wallet is held."
+        }
+        val held = if ((t.feeChains?.size ?: 0) > 1) "Dust chains are" else "Dust chain is"
+        return if (t.settled == "expired") "Not seen paid before the chain stopped taking it: its $held free again."
         else if (t.status == SentStatus.refused) null
-        else "Its Dust chain is held until the fee is seen paid or the chain stops taking the transaction."
+        else "Its $held held until the fee is seen paid or the chain stops taking the transaction."
     }
     if (t.status == SentStatus.returned && t.settled == null) {
         return "Handed back to the dApp unsubmitted: its ${spends(t)} are held until ${if (t.isUnshielded) "the wallet" else "a sync"} sees them spent " +
@@ -153,7 +161,7 @@ private fun settledText(t: SentTransfer): String? {
 private fun summary(t: SentTransfer): String {
     val token = token(t)
     val spent = if (t.isUnshielded) "outputs ${(t.outputs ?: emptyList()).joinToString(" ")}" else "coins ${t.positions.joinToString(" ")}"
-    val what = if (t.isFee) "fee of a dApp's transaction, Dust chain ${t.feeChain?.toString() ?: "none"}"
+    val what = if (t.isFee) "fee of a dApp's transaction, Dust ${t.feeChains?.let { chainsText(it) } ?: "chain none"}"
     else "${units(t.amount, token.decimals)} ${token.symbol}${if (t.isUnshielded) " unshielded" else ""} to ${t.to}"
     val parts = mutableListOf(
         what, verdict(t),

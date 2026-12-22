@@ -1,11 +1,15 @@
 // The Kotlin side of a transfer against the web wallet's own answers (`fixtures/transfer-web-wallet.json`, written by
 // `scripts/transfer-web-wallet.mts` from the web wallet's functions over a synthetic chain of made-up keys):
 //
-// - the coin choice (`chooseCoins`) and the fee-coin choice (`feeChains`), case for case;
+// - the coin choice (`chooseCoins`) and the pool of Dust chains that can pay a fee (`feeChains`), case for case;
 // - for each transfer, what `transferInputs` gathers from the wallet's last sync (the coins chosen, their paths and
-//   root, the chain that pays, its coin, Night record, paths and roots, the parameters, the time) equal field by field
-//   to what the web wallet's `draftTransfer` took, and the review of the Rust library's `draftTransfer` equal to the web
-//   wallet's in every figure the ledger's randomness does not move, the fee within 0.1 %; a refusal in the same words;
+//   root, the chains that can pay, each one's coin, Night record, paths and roots, the parameters, the time) equal field
+//   by field to what the web wallet's `draftTransfer` took, and the review of the Rust library's `draftTransfer` equal to
+//   the web wallet's in every figure the ledger's randomness does not move, the fee within 0.1 %; a refusal in the same
+//   words;
+// - the fee cases: the shared table of the Dust coin choice (`fixtures/fee-cases.json`, spec 00105, F1) made from the
+//   wallet's own chains, where the library takes the same chains as the web wallet, in the same order, each paying the
+//   same share (the last the rest of a fee within 0.1 %), in as many passes, or refuses for the same reason;
 // - the holder of the unproved transaction gives its bytes only inside a closure and drops them when cleared;
 // - the refusals of `coinPath`, `dustFee` and `transferInputs`.
 //
@@ -18,6 +22,7 @@ package umbra.wallet
 
 import java.io.File
 import java.io.FileNotFoundException
+import java.math.BigInteger
 import java.util.Locale
 import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
@@ -42,6 +47,7 @@ import umbra.client.assertThrowsError
 import umbra.client.manifestFormat
 import uniffi.ps_client.PsException
 import uniffi.ps_client.TransferRequest
+import uniffi.ps_client.TransferReview
 import uniffi.ps_client.WalletKeys
 
 class TransferTests {
@@ -200,24 +206,108 @@ class TransferTests {
     }
 
     /**
-     * The chains that can pay, most valuable first, equal values in the order the sync holds them; the others left out
-     * for the web wallet's reasons (waiting, paying a transfer already sent, paths of another height or missing, a coin
-     * made after the block).
+     * The chains that can pay, the pool the library chooses among: in ascending generation index, those worth 0
+     * included; the others left out for the web wallet's reasons (waiting, paying a transfer already sent, paths of
+     * another height or missing, a coin made after the block).
      */
     @Test
-    fun testChoosesTheFeeCoinAsTheWebWallet() {
+    fun testGathersTheFeePoolAsTheWebWallet() {
         val s = synthetic()
         val manifest = fixture["sync"]!!["dust"]!!["manifest"]!!
         for (set in fixture["fees"]!!.array!!) {
             val (_, dust) = walletHalves()
             dust.state = dust.state.copy(manifest = dustManifest(manifest), chains = set["chains"]!!.array!!.map { chain(it) })
-            val chosen = feeChains(keys = s.keys, wallet = dust)
-            val expected = set["chosen"]!!.array!!
+            val pool = feeChains(keys = s.keys, wallet = dust)
+            val expected = set["pool"]!!.array!!
             val name = set["name"]!!.string!!
-            assertEquals(name, expected.map { it["index"]!!.int!! }, chosen.map { it.chain.index })
-            assertEquals(name, expected.map { it["value"]!!.string!! }, chosen.map { it.value })
-            assertEquals(name, expected.map { it["ctime"]!!.int!!.toULong() }, chosen.map { it.ctime })
-            assertEquals(name, expected.map { it["height"]!!.int!! }, chosen.map { it.height })
+            assertEquals(name, expected.map { it["index"]!!.int!! }, pool.map { it.chain.index })
+            assertEquals(name, expected.map { it["value"]!!.string!! }, pool.map { it.value })
+            assertEquals(name, expected.map { it["ctime"]!!.int!!.toULong() }, pool.map { it.ctime })
+            assertEquals(name, expected.map { it["height"]!!.int!! }, pool.map { it.height })
+        }
+    }
+
+    /**
+     * The chains that pay a fee, as the library's draft and the web wallet's review name them: the same chains in the
+     * same order, each but the last paying the same share (its whole value), the shares adding up to the fee.
+     */
+    private fun sharesAgree(review: TransferReview, web: JSONValue, name: String) {
+        val ours = review.feeChains
+        val theirs = web["feeChains"]!!.array!!
+        assertEquals("$name: the chains that pay", theirs.map { it["chain"]!!.int!! }, ours.map { it.chain.toLong() })
+        assertEquals("$name: the shares taken whole", theirs.dropLast(1).map { it["pays"]!!.string!! }, ours.dropLast(1).map { it.pays })
+        val sum = ours.fold(BigInteger.ZERO) { a, c -> a + BigInteger(c.pays) }
+        assertEquals("$name: the shares add up to the fee", BigInteger(review.fee), sum)
+        assertEquals("$name: the passes", web["feeRounds"]!!.int!!, review.feeRounds.toLong())
+    }
+
+    /**
+     * The shared table's cases of the Dust coin choice, made from the wallet's own chains: the library takes the web
+     * wallet's chains, in its order, with its shares and passes, or refuses for its reason. Its own words: a pool the
+     * passes run through ("exhausted"), a pool left with chains worth 0 ("declined"); with no chain at all, the wallet's
+     * guard, in the web wallet's words. And the outcome is the table's: the coins it names, its passes.
+     */
+    @Test
+    fun testChoosesTheFeeCoinAsTheWebWallet() {
+        val s = synthetic()
+        val table = JSON.value(fixtureText("fee-cases.json"))["cases"]!!.array!!
+        val cases = fixture["feeCases"]!!.array!!
+        assertEquals(11, cases.size)
+        assertEquals("the one case not made: the cost of each spend leaving two coins short", 12, table.size)
+        val request = TransferRequest(
+            tokenType = hex(cases[0]["inputs"]!!["request"]!!["type"]), amount = "400000", to = cases[0]["inputs"]!!["request"]!!["to"]!!.string!!,
+        )
+        for (c in cases) {
+            val name = c["name"]!!.string!!
+            val expected = table.first { it["name"]?.string == name }["expected"]!!
+            val ids = c["ids"]!!.members!!.associate { it.second.int!! to it.first }
+            val (_, dust) = walletHalves()
+            dust.state = dust.state.copy(
+                genesis = s.dust.state.genesis, eraFirstHeight = s.dust.state.eraFirstHeight, manifest = dustManifest(c["manifest"]!!),
+                chains = c["chains"]!!.array!!.map { chain(it) },
+            )
+            assertEquals(name, c["pool"]!!.array!!.map { it["index"]!!.int!! }, feeChains(keys = s.keys, wallet = dust).map { it.chain.index })
+            val inputs: TransferInputs
+            val drafted: DraftedTransfer
+            try {
+                inputs = transferInputs(keys = s.keys, shielded = s.shielded, dust = dust, network = s.network, parameters = s.parameters, request = request, now = s.now)
+                // A refusal's inputs are the request alone: the web wallet keeps none past it.
+                if (c["error"]?.string == null) assertEquals(name, emptyList<String>(), differences("inputs", inputs.json, c["inputs"]))
+                drafted = draftTransfer(keys = s.keys, inputs = inputs)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val words = message(e)
+                val refused = c["error"]?.string ?: fail("$name: refused, where the web wallet drafted: $words") as Nothing
+                assertEquals(name, false, expected["ok"]?.bool)
+                when (c["reason"]?.string) {
+                    "exhausted" -> assertTrue("$name: $words", words.startsWith("the Dust chains that can pay now do not cover the fee: "))
+                    "declined" -> assertTrue(
+                        "$name: $words",
+                        words.startsWith("the Dust chains that can pay now do not cover the fee of at least ") && words.endsWith("are worth 0 at the declared time"),
+                    )
+                    else -> assertEquals(name, refused, words)
+                }
+                assertEquals(name, expected["reason"]!!.string!!, c["reason"]?.string ?: "exhausted")
+                println("FEE-CASE $name: refused: $words")
+                continue
+            }
+            try {
+                val web = c["review"]
+                if (web == null || c["error"]?.string != null) fail("$name: drafted, where the web wallet refused: ${c["error"]?.string ?: ""}")
+                sharesAgree(drafted.review, web!!, name)
+                val fee = drafted.review.fee.toDouble()
+                val webFee = web["fee"]!!.string!!.toDouble()
+                assertTrue("$name: the fee ${drafted.review.fee}, the web wallet's ${web["fee"]!!.string!!}", abs(fee - webFee) / webFee <= 0.001)
+                assertEquals("$name: the table's coins", expected["taken"]!!.array!!.map { it["id"]!!.string!! }, drafted.review.feeChains.map { ids[it.chain.toLong()] })
+                assertEquals("$name: the table's passes", expected["passes"]!!.int!!, drafted.review.feeRounds.toLong())
+                println(
+                    "FEE-CASE $name: chains ${drafted.review.feeChains.joinToString(", ") { "${it.chain} pays ${it.pays}" }}; " +
+                        "fee ${drafted.review.fee} (the web wallet's ${web["fee"]!!.string!!}), passes ${drafted.review.feeRounds}",
+                )
+            } finally {
+                drafted.clear()
+            }
         }
     }
 
@@ -249,9 +339,18 @@ class TransferTests {
                     assertEquals(name, emptyList<String>(), differences("inputs", inputs.json, t["inputs"]))
                     val review = drafted.review.json
                     val web = t["review"]!!
-                    for (key in listOf("tokenType", "amount", "to", "inputs", "change", "rootHeight", "root", "feeChain", "dustHeight", "dustTime", "goodUntil", "ttl")) {
+                    assertEquals(
+                        name,
+                        listOf(
+                            "tokenType", "amount", "to", "inputs", "paymentCommitment", "change", "changeCommitment", "rootHeight", "root", "fee",
+                            "feeRounds", "feeChains", "dustHeight", "dustTime", "goodUntil", "ttl",
+                        ),
+                        review.members!!.map { it.first },
+                    )
+                    for (key in listOf("tokenType", "amount", "to", "inputs", "change", "rootHeight", "root", "dustHeight", "dustTime", "goodUntil", "ttl")) {
                         assertEquals(name, emptyList<String>(), differences("review.$key", review[key], web[key]))
                     }
+                    sharesAgree(drafted.review, web, name)
                     val fee = drafted.review.fee.toDouble()
                     val webFee = web["fee"]!!.string!!.toDouble()
                     val gap = abs(fee - webFee) / webFee
@@ -261,7 +360,7 @@ class TransferTests {
                     assertTrue(drafted.held)
                     println(
                         "TRANSFER-CASE $i ${t["name"]!!.string!!}: ${inputs.coins.size} coin(s), fee ${drafted.review.fee} (the web wallet's " +
-                            "${web["fee"]!!.string!!}, ${String.format(Locale.ROOT, "%.4f", gap * 100)} %), rounds ${drafted.review.feeRounds} " +
+                            "${web["fee"]!!.string!!}, ${String.format(Locale.ROOT, "%.4f", gap * 100)} %), passes ${drafted.review.feeRounds} " +
                             "(${web["feeRounds"]!!.int!!}), ${drafted.size} bytes (${t["transactionBytes"]!!.int!!})",
                     )
                     if (runs != null) {
@@ -369,7 +468,7 @@ class TransferTests {
         // No chain can pay: waiting, or paying a transfer already sent.
         val chains = s.dust.state.chains
         s.dust.state = s.dust.state.copy(chains = chains.map { it.copy(sentIn = "ab") })
-        assertEquals("no Dust coin of this wallet can pay a fee now: each is waiting for a sync to read its paths, or pays a transfer already sent", refusal())
+        assertEquals("no Dust coin of this wallet can pay a fee now: it holds none, or each pays a transfer already sent", refusal())
         s.dust.state = s.dust.state.copy(chains = chains)
 
         // A coin's path: its group unread, read while filling at another height, a slot that is not the coin's, a record

@@ -18,7 +18,14 @@
 //
 // Every wait here (the opening, a call, a submission) ends when the coroutine waiting is cancelled; the iOS wallet's
 // waits do not. A submission whose connection ends before a status said the transaction was in a block ends at once
-// with that reason (the app reports the outcome as unknown); the iOS wallet's waits for statuses that cannot come.
+// with that reason (the app reports the outcome as unknown); the iOS wallet ends it at once only before the node's first
+// status, and after it at the deadline below.
+//
+// A submission's end (spec 00105, D1 to D4): from the node's first status a block has `finalitySeconds` to come, else the
+// submission ends with its outcome not known (`SubmissionUnknown`); a header's answer, or a failed lookup, counts only
+// while its block is the one the last status named, and a retraction stops the time finality has; a failed lookup of
+// the block that holds the transaction is no refusal (`SubmissionUnknown`, with the node's words); a subscription's
+// notifications reach its handler one at a time and in the order they came, those that came before its answer first.
 // Ported from the iOS wallet's `Sources/UmbraWallet/Send/Node.swift`.
 
 package umbra.wallet
@@ -61,8 +68,27 @@ class NodeRefusal(
 }
 
 /**
+ * A submission the node took whose outcome is not known: no block came within the time after the node's first status,
+ * or the node failed the lookup of the block that holds it. Not a refusal, whatever its words: the transaction may be in
+ * the chain, so what it spends stays marked.
+ */
+class SubmissionUnknown(val reason: String) : Exception(reason) {
+    override val message: String get() = reason
+
+    override fun toString(): String = reason
+}
+
+/** A subscription's notifications, handed to its handler one at a time and in the order they came. */
+private class Delivery(val handler: (JSONValue) -> Unit) {
+    val pending = ArrayDeque<JSONValue>()
+
+    /** Whether a caller is handing them out: whoever finds it idle hands out every one that waits. */
+    var draining = false
+}
+
+/**
  * One JSON-RPC connection to a node over a WebSocket. Calls are answered in any order; a subscription's notifications
- * that arrive before its identifier is known are kept for it.
+ * that arrive before its identifier is known are kept for it, and handed out before any later one.
  *
  * The socket's events are read by a coroutine of the connection's own, until they end (after `closed`): close the
  * connection when done with it.
@@ -82,7 +108,7 @@ class NodeConnection private constructor(private val socket: TopicSocket, privat
     private val lock = ReentrantLock()
     private var next = 1L
     private val waiting = HashMap<Long, Waiting>()
-    private val subscriptions = HashMap<String, (JSONValue) -> Unit>()
+    private val subscriptions = HashMap<String, Delivery>()
 
     /** Notifications that arrived before their subscription's identifier was known. */
     private val early = ArrayList<Pair<String, JSONValue>>()
@@ -173,12 +199,18 @@ class NodeConnection private constructor(private val socket: TopicSocket, privat
         if (first) openWaiter.completeExceptionally(error)
     }
 
-    /** The socket ended: the opening fails if it had not opened, and every call waiting fails. */
+    /**
+     * The socket ended: the opening fails if it had not opened, every call waiting fails, and the subscriptions' handlers
+     * are let go (no notification can come; a handler holds what its caller follows). Notifications that came before
+     * their subscription's answer was taken stay, for that subscription to hand out (a node's first status, then its
+     * end, can come before the subscribing call goes on).
+     */
     private fun end(why: String) {
         openFailed(WalletError("the node at $url is unreachable"), close = false)
         val failing: List<CompletableDeferred<JSONValue>> = lock.withLock {
             val error = closed ?: WalletError("the connection to the node at $url $why")
             closed = error
+            subscriptions.clear()
             val all = waiting.values.map { it.answer }
             waiting.clear()
             all
@@ -206,12 +238,36 @@ class NodeConnection private constructor(private val socket: TopicSocket, privat
         val params = m["params"] ?: return
         val subscription = params["subscription"]?.let { subscriptionKey(it) } ?: return
         val result = params["result"] ?: JSONValue.`null`
-        val handler: ((JSONValue) -> Unit)? = lock.withLock {
-            val handler = subscriptions[subscription]
-            if (handler == null) early.add(subscription to result)
-            handler
+        val idle: Delivery? = lock.withLock {
+            val delivery = subscriptions[subscription]
+            if (delivery == null) {
+                early.add(subscription to result)
+                return@withLock null
+            }
+            delivery.pending.addLast(result)
+            if (delivery.draining) return@withLock null
+            delivery.draining = true
+            delivery
         }
-        handler?.invoke(result)
+        idle?.let { drain(it) }
+    }
+
+    /**
+     * Hands `delivery`'s notifications to its handler in order, outside the lock (a handler may close the connection),
+     * until none waits.
+     */
+    private fun drain(delivery: Delivery) {
+        while (true) {
+            val result = lock.withLock {
+                if (delivery.pending.isEmpty()) {
+                    delivery.draining = false
+                    null
+                } else {
+                    delivery.pending.removeFirst()
+                }
+            } ?: return
+            delivery.handler(result)
+        }
     }
 
     /** Calls `method` with `params` and gives its result; throws the node's refusal, or when the connection ends. */
@@ -241,24 +297,32 @@ class NodeConnection private constructor(private val socket: TopicSocket, privat
         }
     }
 
-    /** Calls a subscribing method and hands each of its notifications to `onResult`, those that came early first. */
+    /**
+     * Calls a subscribing method and hands each of its notifications to `onResult`, one at a time and in the order they
+     * came, those that came early first.
+     */
     suspend fun subscribe(method: String, params: List<JSONValue>, onResult: (JSONValue) -> Unit) {
         val answer = call(method, params)
         val subscription = subscriptionKey(answer) ?: throw WalletError("$method: the node gave no subscription")
-        val kept: List<JSONValue> = lock.withLock {
-            subscriptions[subscription] = onResult
-            val mine = early.filter { it.first == subscription }.map { it.second }
+        val delivery = Delivery(onResult)
+        val kept: Boolean = lock.withLock {
+            for (e in early) if (e.first == subscription) delivery.pending.addLast(e.second)
             early.removeAll { it.first == subscription }
-            mine
+            delivery.draining = delivery.pending.isNotEmpty()
+            // Kept only while the connection runs: after its end no notification comes.
+            if (closed == null) subscriptions[subscription] = delivery
+            delivery.draining
         }
-        for (result in kept) onResult(result)
+        if (kept) drain(delivery)
     }
 
-    /** Closes the connection; calls still waiting fail. */
+    /** Closes the connection; calls still waiting fail, and the subscriptions' handlers are let go. */
     fun close() {
         val error = lock.withLock {
             val error = closed ?: WalletError("the connection to the node was closed")
             closed = error
+            subscriptions.clear()
+            early.clear()
             error
         }
         endWaiter.complete(error)
@@ -443,8 +507,24 @@ data class Submission(
 private class Following {
     val lock = ReentrantLock()
     var done = false
+
+    /** The block that holds the transaction, once its header was read; null before, and after a retraction. */
     var inBlock: BlockRef? = null
+
+    /**
+     * The block the last "in block" or "finalized" status named, its header read or not; null after a retraction. A
+     * header's answer, or a failed lookup, counts only for it.
+     */
+    var current: String? = null
     var toInBlockMs: Double? = null
+
+    /** From the node's first status (null before it): the time a block has to come. */
+    var deadline: Job? = null
+
+    /** That time is up while a block holds the transaction: a retraction then ends the submission at once. */
+    var late = false
+
+    /** From the header of the block that holds it: the time finality has to come. */
     var timer: Job? = null
 
     /** Whether a status said the transaction was in a block (`inBlock` or `finalized`), even if it was retracted since. */
@@ -459,7 +539,10 @@ private class Following {
  * once and nothing is spent), or when the node drops it from its pool. A transaction in a block whose finality does
  * not come within `finalitySeconds` is returned with `finalized` null. When the connection ends after the node took the
  * submission and before a status said the transaction was in a block, this throws at once that the connection closed
- * before the transaction was in a block: whether it reaches one is not known (the iOS wallet waits on instead).
+ * before the transaction was in a block: whether it reaches one is not known (the iOS wallet ends at once only before
+ * the node's first status). Throws `SubmissionUnknown` when no block holds it `finalitySeconds` after the node's first
+ * status (that time starts with the status that ends `withNode`'s wait), or when the node fails the lookup of the block
+ * that holds it.
  */
 suspend fun submitTransaction(
     node: NodeConnection,
@@ -476,11 +559,14 @@ suspend fun submitTransaction(
     val work = Job(currentCoroutineContext()[Job])
     val scope = CoroutineScope(work + Dispatchers.Default)
 
-    fun finish(finalized: BlockRef?) {
+    // `holds`, read under the lock with the end: the submission ends only if it holds (a header's answer, a failed
+    // lookup or a timer counts only while its block is still the one that holds the transaction).
+    fun finish(finalized: BlockRef?, holds: () -> Boolean = { true }) {
         val submission = f.lock.withLock {
-            if (f.done) return@withLock null
+            if (f.done || !holds()) return@withLock null
             f.done = true
             f.timer?.cancel()
+            f.deadline?.cancel()
             Submission(
                 inBlock = f.inBlock,
                 finalized = finalized,
@@ -491,18 +577,55 @@ suspend fun submitTransaction(
         f.outcome.complete(submission)
     }
 
-    fun fail(error: Exception) {
+    fun fail(error: Exception, holds: () -> Boolean = { true }) {
         val first = f.lock.withLock {
-            if (f.done) return@withLock false
+            if (f.done || !holds()) return@withLock false
             f.done = true
             f.timer?.cancel()
+            f.deadline?.cancel()
             true
         }
         if (first) f.outcome.completeExceptionally(error)
     }
 
+    val noBlock = SubmissionUnknown("the node took the transaction and no block held it within ${jsSeconds(finalitySeconds)} s")
+
+    /** The time a block had to come is up: the submission ends unless a block holds the transaction now. */
+    fun deadlinePassed() {
+        val end = f.lock.withLock {
+            if (f.done) return@withLock false
+            if (f.inBlock != null) {
+                f.late = true
+                return@withLock false
+            }
+            true
+        }
+        if (end) fail(noBlock)
+    }
+
+    /** A lookup of the block `hash` failed: the outcome is not known, and the node's words are kept. */
+    fun lookupFailed(hash: String, error: Exception): SubmissionUnknown {
+        val words = when (error) {
+            is NodeRefusal -> error.description
+            is WalletError -> error.message
+            else -> error.toString()
+        }
+        return SubmissionUnknown("the node did not give the block $hash that holds the transaction: $words")
+    }
+
     fun status(result: JSONValue) {
-        if (f.lock.withLock { f.done }) return
+        val ended = f.lock.withLock {
+            if (f.done) return@withLock true
+            // The node's first status: from now a block has `finalitySeconds` to come.
+            if (f.deadline == null) {
+                f.deadline = scope.launch {
+                    delay(finalitySeconds.seconds)
+                    deadlinePassed()
+                }
+            }
+            false
+        }
+        if (ended) return
         val name: String
         val value: JSONValue?
         when (result) {
@@ -520,34 +643,58 @@ suspend fun submitTransaction(
                 value = null
             }
         }
+        if (name == "retracted") {
+            // No block holds it: the time finality had stops, and starts again at the next block; let go before the
+            // status is told, so a timer ending meanwhile finds no block. A connection that ends now gives the unknown
+            // outcome at once, as before "in block".
+            val late = f.lock.withLock {
+                f.inBlock = null
+                f.current = null
+                f.reachedBlock = false
+                f.timer?.cancel()
+                f.timer = null
+                f.late
+            }
+            onStatus?.invoke(name)
+            if (late) fail(noBlock)
+            return
+        }
         onStatus?.invoke(name)
         val hash = value?.string
         if (name == "inBlock" && hash != null) {
             f.lock.withLock {
                 f.toInBlockMs = now() - started
                 f.reachedBlock = true
+                f.current = hash
             }
             scope.launch {
                 try {
                     val ref = blockRef(node, hash)
-                    f.lock.withLock { f.inBlock = ref }
-                    onStatus?.invoke("in block ${ref.height}")
-                    f.lock.withLock {
+                    // Counted only while this block holds the transaction: not after a retraction or a later block.
+                    val counts = f.lock.withLock {
+                        if (f.done || f.current != hash) return@withLock false
+                        f.inBlock = ref
                         if (f.timer == null) {
                             f.timer = scope.launch {
                                 delay(finalitySeconds.seconds)
-                                finish(null)
+                                // Not after a retraction that came as it woke: no block holds the transaction then.
+                                finish(null) { f.inBlock != null }
                             }
                         }
+                        true
                     }
+                    if (counts) onStatus?.invoke("in block ${ref.height}")
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    fail(e)
+                    fail(lookupFailed(hash, e)) { f.current == hash }
                 }
             }
         } else if (name == "finalized" && hash != null) {
-            f.lock.withLock { f.reachedBlock = true }
+            f.lock.withLock {
+                f.reachedBlock = true
+                f.current = hash
+            }
             scope.launch {
                 try {
                     val ref = blockRef(node, hash)
@@ -556,14 +703,8 @@ suspend fun submitTransaction(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    fail(e)
+                    fail(lookupFailed(hash, e))
                 }
-            }
-        } else if (name == "retracted") {
-            // No longer in a block: a connection that ends now gives the unknown outcome at once, as before "in block".
-            f.lock.withLock {
-                f.inBlock = null
-                f.reachedBlock = false
             }
         } else if (name in listOf("invalid", "dropped", "usurped", "finalityTimeout")) {
             fail(WalletError("the node reports the transaction as $name"))
@@ -583,7 +724,7 @@ suspend fun submitTransaction(
             // The node took the submission. Its connection ending before a status said the transaction was in a block,
             // no status can come any more and whether it reaches a block is not known: the submission ends at once. Every
             // status that came before the end was handled by then (the connection reads its socket in order). After "in
-            // block", the iOS wallet's behaviour is kept: the wait for finality runs on.
+            // block", the wait for finality runs on, and the deadline from the first status bounds it.
             val end = node.ended()
             if (!f.lock.withLock { f.reachedBlock }) {
                 fail(WalletError("${end.message ?: "the connection to the node closed"} before the transaction was in a block"))

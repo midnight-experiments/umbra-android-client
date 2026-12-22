@@ -151,7 +151,7 @@ class UnshieldedTests {
             UnshieldedOutput(
                 row = UnshieldedRow(
                     intentHash = b.intentHash, outputNo = b.outputNo, tokenType = night, value = "400000", height = 5, txIndex = 1,
-                    blockTime = "2026-12-01T00:00:30.000Z", spentHeight = 14, spentTxIndex = 1,
+                    blockTime = "2026-12-01T00:00:30.000Z", spentHeight = 14, spentTxIndex = 1, registeredForDustGeneration = false,
                 ),
             ),
             wallet.state.outputs[1],
@@ -746,10 +746,15 @@ class UnshieldedTests {
 
     @Test
     fun testARowAndAChangeThatCarryRegisteredForDustGenerationAreTaken() {
+        // Kept as given (spec 00105, Decisions 10 and 11): true, false, and null or no field (a server that does not run
+        // `core-dust-generations`); any other value refuses the row, as one of another shape.
         val read = unwrap(row())
-        // True, false, and null (a server that does not run `core-dust-generations`).
-        for (registered in listOf("true", "false", "null")) {
-            assertEquals(registered, read, row(mapOf("registeredForDustGeneration" to registered)))
+        assertNull(read.registeredForDustGeneration)
+        for ((registered, kept) in listOf(Pair("true", true), Pair("false", false), Pair("null", null))) {
+            assertEquals(registered, read.copy(registeredForDustGeneration = kept), row(mapOf("registeredForDustGeneration" to registered)))
+        }
+        for (other in listOf("\"true\"", "1", "0", "{}", "[]")) {
+            assertNull(other, row(mapOf("registeredForDustGeneration" to other)))
         }
         val ab = "ab".repeat(32)
         fun change(registered: String?): String =
@@ -758,15 +763,19 @@ class UnshieldedTests {
         val taken = UnshieldedChange(intentHash = ab, outputNo = 1, tokenType = night, value = "400000", txIndex = 0, blockTime = null)
         val changes = readUnshieldedChanges(JSON.value("""{"address":"$followAddress","spent":[],"created":[${change(null)}]}"""))
         assertEquals(UnshieldedChanges(address = followAddress, incompleteResponse = false, spent = emptyList(), created = listOf(taken)), changes)
-        for (registered in listOf("true", "false", "null")) {
+        for ((registered, kept) in listOf(Pair("true", true), Pair("false", false), Pair("null", null))) {
             val both = readUnshieldedChanges(
                 JSON.value("""{"address":"$followAddress","spent":[${change(registered)}],"created":[${change(registered)}]}"""),
             )
+            val flagged = taken.copy(registeredForDustGeneration = kept)
             assertEquals(
                 registered,
-                UnshieldedChanges(address = followAddress, incompleteResponse = false, spent = listOf(taken), created = listOf(taken)),
+                UnshieldedChanges(address = followAddress, incompleteResponse = false, spent = listOf(flagged), created = listOf(flagged)),
                 both,
             )
+        }
+        for (other in listOf("\"false\"", "1")) {
+            assertNull(other, readUnshieldedChanges(JSON.value("""{"address":"$followAddress","spent":[],"created":[${change(other)}]}""")))
         }
     }
 
@@ -787,12 +796,15 @@ class UnshieldedTests {
                 UnshieldedChanges(
                     address = followAddress, incompleteResponse = false,
                     spent = listOf(
-                        UnshieldedChange(intentHash = a.intentHash, outputNo = a.outputNo, tokenType = night, value = "100", txIndex = 0, blockTime = null),
+                        UnshieldedChange(
+                            intentHash = a.intentHash, outputNo = a.outputNo, tokenType = night, value = "100", txIndex = 0, blockTime = null,
+                            registeredForDustGeneration = false,
+                        ),
                     ),
                     created = listOf(
                         UnshieldedChange(
                             intentHash = mock.rows[1].intentHash, outputNo = mock.rows[1].outputNo, tokenType = night, value = "40", txIndex = 0,
-                            blockTime = null,
+                            blockTime = null, registeredForDustGeneration = false,
                         ),
                     ),
                 ),
@@ -898,7 +910,7 @@ class UnshieldedTests {
             UnshieldedOutput(
                 row = UnshieldedRow(
                     intentHash = mock.rows[2].intentHash, outputNo = mock.rows[2].outputNo, tokenType = night, value = "60", height = 8, txIndex = 0,
-                    blockTime = null, spentHeight = null, spentTxIndex = null,
+                    blockTime = null, spentHeight = null, spentTxIndex = null, registeredForDustGeneration = false,
                 ),
             ),
             wallet.state.outputs[2],

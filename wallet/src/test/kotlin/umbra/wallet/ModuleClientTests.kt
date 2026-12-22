@@ -54,7 +54,7 @@ class ModuleClientTests {
         val file = ByteArray(Math.toIntExact(3 * fileReadBytes + 100)) { (it * 7).toByte() }
         val transport = StandInTransport { request, _ ->
             val range = request.headers["Range"]!!.substring("bytes=".length).split("-").map { it.toInt() }
-            HTTPResponse(status = 206, headers = emptyMap(), body = file.copyOfRange(range[0], range[1] + 1))
+            HTTPResponse(status = 206, headers = mapOf("content-range" to "bytes ${range[0]}-${range[1]}/${file.size}"), body = file.copyOfRange(range[0], range[1] + 1))
         }
         val meter = Meter()
         val client = ModuleClient(base = "http://stand-in/", module = SyncModule.shielded, transport = transport, meter = meter)
@@ -238,6 +238,74 @@ class ModuleClientTests {
         assertEquals(5, transport.sent.size)
     }
 
+    /** The code of a `RouteAnswerError.server`, or the error described. */
+    private fun code(error: Throwable): String = (error as? RouteAnswerError.server)?.code ?: error.toString()
+
+    /**
+     * A fixed range is taken only as asked: a `206` of another range of the same length, or with no `Content-Range`, and
+     * a `200` (the whole file) for a range that does not start at byte 0, are refused; a `200` for a range from byte 0
+     * that is the whole file is taken (spec 00105, C1).
+     */
+    @Test
+    fun testAFixedRangeAnsweredWithAnotherRangeIsRefused(): Unit = runBlocking {
+        val file = bytes(200)
+        val answers = listOf(
+            "another range" to HTTPResponse(status = 206, headers = mapOf("content-range" to "bytes 0-35/200"), body = file.copyOfRange(0, 36)),
+            "no Content-Range" to HTTPResponse(status = 206, headers = emptyMap(), body = file.copyOfRange(36, 72)),
+            "the whole file" to HTTPResponse(status = 200, headers = emptyMap(), body = file.copyOfRange(0, 36)),
+        )
+        for ((what, answer) in answers) {
+            val client = ModuleClient(base = "http://stand-in", module = SyncModule.dust, transport = StandInTransport { _, _ -> answer }, meter = Meter())
+            val error = try {
+                client.fileRange("generation-paths", start = 36, end = 72, etag = "ab")
+                null
+            } catch (error: Exception) {
+                error
+            }
+            assertNotNull("$what was taken", error)
+            assertEquals(what, "wrong-range", code(error!!))
+        }
+        val whole = ModuleClient(
+            base = "http://stand-in", module = SyncModule.dust,
+            transport = StandInTransport { _, _ -> HTTPResponse(status = 200, headers = emptyMap(), body = file.copyOfRange(0, 36)) }, meter = Meter(),
+        )
+        val read = whole.fileRange("generation-paths", start = 0, end = 36, etag = "ab")
+        assertArrayEquals(file.copyOfRange(0, 36), read)
+    }
+
+    /**
+     * A pinned tail that needs more than one range joins its answers only under one strong `ETag`: a first `206` with
+     * none, or a weak one, is refused, as is a later `206` whose `ETag` is missing or another; a tail in one answer needs
+     * none (spec 00105, C1). Answer 0 stands for every answer.
+     */
+    @Test
+    fun testAPinnedTailJoinsItsAnswersOnlyUnderTheFirstStrongEtag(): Unit = runBlocking {
+        suspend fun tail(size: Int, answer: Int, etag: String?): FileTail {
+            val server = TailServer(file = bytes(size), limit = 1000)
+            val transport = StandInTransport { request, n ->
+                val a = server.answer(request)
+                if (!(answer == 0 || n == answer)) return@StandInTransport a
+                val headers = a.headers.toMutableMap()
+                if (etag == null) headers.remove("etag") else headers["etag"] = etag
+                HTTPResponse(status = a.status, headers = headers.toMap(), body = a.body)
+            }
+            return ModuleClient(base = "http://stand-in", module = SyncModule.dust, transport = transport, meter = Meter()).fileTail("spends", from = 100, pinned = true)
+        }
+        val cases = listOf<Pair<Int, String?>>(1 to null, 1 to "W/\"ab\"", 0 to "\"ab\", \"cd\"", 2 to null, 2 to "\"other\"", 3 to "\"other\"")
+        for ((answer, etag) in cases) {
+            val error = try {
+                tail(2500, answer, etag)
+                null
+            } catch (error: Exception) {
+                error
+            }
+            assertNotNull("answer $answer with the ETag ${etag ?: "missing"} was taken", error)
+            assertEquals("answer $answer, ETag ${etag ?: "missing"}", "wrong-range", code(error!!))
+        }
+        val one = tail(900, answer = 1, etag = null)
+        assertArrayEquals("one answer: nothing to join", bytes(900).copyOfRange(100, 900), one.bytes)
+    }
+
     @Test
     fun testContentRangeAndEntityTag() {
         assertEquals(ContentRange("bytes 0-9/10"), ContentRange("bytes 0-9/10"))
@@ -256,6 +324,7 @@ class ModuleClientTests {
         assertEquals("ab12", entityTag("\"ab12\""))
         assertNull(entityTag("W/\"ab12\""))
         assertNull(entityTag("ab12"))
+        assertNull("two tags are not one strong tag", entityTag("\"ab\", \"cd\""))
         assertNull(entityTag(null))
         assertEquals("bytes=36-", ModuleRoutes.range(from = 36))
     }

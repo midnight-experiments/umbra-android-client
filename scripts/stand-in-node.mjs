@@ -32,6 +32,9 @@
 //                  the next ones valid;         submission: ready, in block H + 1, finalized H + 1
 //   /silent     the socket opens and no request is answered
 //   /silent-submit  every read and validation answered (valid); a submission never answered
+//   /header-error   valid;                     submission: ready, in block H + 1, finalized H + 1; the header of block
+//                  H + 1 answered with an error whose words read like a refusal (error -32000, "the node reports the
+//                  transaction as invalid")
 //
 // Each request is a line of `--log`: the path, the method, its parameters (a long text replaced by its length and
 // SHA-256), and for a validation or a submission the SHA-256 of the extrinsic it carries. A plain GET of
@@ -188,6 +191,7 @@ server.on("upgrade", (req, socket, head) => {
         record(line);
         const n = heights.get(params[0] ?? blockHash(BEST));
         if (n === undefined) return reply(null);
+        if (path === "/header-error" && n === BEST + 1) return refuse(-32000, "the node reports the transaction as invalid");
         return reply({ number: `0x${n.toString(16)}`, parentHash: blockHash(Math.max(0, n - 1)), stateRoot: `0x${"00".repeat(32)}`, extrinsicsRoot: `0x${"00".repeat(32)}`, digest: { logs: [] } });
       }
       case "midnight_zswapStateRoot": {

@@ -7,14 +7,16 @@ comma as its decimal separator). Opening Send starts a sync, and Review waits fo
 transfer spends, the change, the root it states, and the proofs it takes on this device. **Send now** then runs:
 
 1. **Sync**, only when the last sync is more than 3 minutes old;
-2. **Build**: the coins and their Merkle paths, the payment and the change, the fee in Dust from the most valuable
-   Dust chain that can pay now, as an unproved transaction;
-3. **Root against the node**: the node's genesis is the wallet's, and its Zswap root at the last sync's block is the one
+2. **Paths**, only when a coin or a Dust chain the transfer uses has no path at the last sync's height: up to 3 syncs
+   for those paths, then a refusal that names what could not be synced;
+3. **Build**: the coins and their Merkle paths, the payment and the change, the fee in Dust from the chains that can
+   pay now, taken as midnight-wallet takes them (the smallest worth more than 0 first), as an unproved transaction;
+4. **Root against the node**: the node's genesis is the wallet's, and its Zswap root at the last sync's block is the one
    the coins' paths lead to;
-4. **Prove**, on the device, or at the proof server Config names: one proof a coin spent, one a new coin, one for the
-   Dust spend;
-5. **Node's verdict**, asked without submitting;
-6. **Submit**, followed into a block and to finality.
+5. **Prove**, on the device, or at the proof server Config names: one proof a coin spent, one a new coin, one a Dust
+   spend;
+6. **Node's verdict**, asked without submitting;
+7. **Submit**, followed into a block and to finality.
 
 Each step shows its state and its time. A node that does not answer within 20 seconds fails its step. A root that
 expired is said, and the transfer is synced, built and proved again, twice at most. A proof cannot be stopped: Cancel

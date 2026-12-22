@@ -1,7 +1,7 @@
 // The tests of the following of new heights (`Follow.kt`), with no server: frames held during the wallet's other
-// operations, the frames read strictly, the files appended to, the record kept after Stop, and the socket's loop with a
-// stand-in socket (the subscription, the frames, a sync due only with the setting on, the reconnect after its delay,
-// Stop).
+// operations, the frames read strictly, the files appended to, the record kept after Stop, the height seen and the
+// catch-up a sync must not undo, a spend found at the next launch, and the socket's loop with a stand-in socket (the
+// subscription, the frames, a sync due only with the setting on, the reconnect after its delay, Stop).
 //
 // The wallet is the BIP-39 test phrase of 32 zero bytes of entropy (public, `FollowPhrase.kt`), its storage in memory;
 // what its files hold is set by each case. The loop's tests run the follower and its owner on one thread
@@ -139,6 +139,121 @@ class FollowTests {
         assertNull("Forget synced data stops following", wallet.following)
     }
 
+    /**
+     * A frame that is a gap leaves the height seen as it was: its height may be one no server reached. An applied frame's
+     * height counts (spec 00105, B1).
+     */
+    @Test
+    fun testAGapFrameLeavesTheHeightSeenUnset() {
+        val (wallet, follow) = wallet()
+        assertFalse(follow.received(frame(105)))
+        assertEquals(listOf(SocketOutcome.gap, SocketOutcome.gap), follow.socketView.log.lastOrNull()?.messages?.map { it.outcome })
+        assertNull(wallet.heightSeen)
+        val (other, next) = wallet()
+        assertFalse(next.received(frame(101)))
+        assertEquals(listOf(SocketOutcome.applied, SocketOutcome.applied), next.socketView.log.lastOrNull()?.messages?.map { it.outcome })
+        assertEquals(101L, other.heightSeen)
+    }
+
+    /**
+     * A frame marks a held coin spent; the save writes the nullifier file and the state's write fails, as when the
+     * process ends between the two. At the next launch the coin is spent: the entries past the count the stored state
+     * was compared with are compared at load (spec 00105, B8).
+     */
+    @Test
+    fun testASpendWhoseStateWasNotWrittenIsFoundAtTheNextLaunch() {
+        val storage = FailingStorage()
+        val wallet = Wallet.open(server = followServer, secret = followPhrase, storage = storage)
+        val follow = wallet.follow()
+        wallet.filesAt = FilesAt(100, 100)
+        val w = wallet.shielded
+        val zeros = "00".repeat(32)
+        w.state = w.state.copy(
+            genesis = "a1".repeat(32), filesHeight = 100,
+            coins = listOf(
+                WalletCoin(
+                    position = 0, commitment = zeros, nonce = zeros, type = zeros, value = "1", nullifier = "ab".repeat(7) + "00".repeat(25),
+                    foundAt = 90, spentEntries = emptyList(), spend = null, cleanReads = emptyList(), pathHeight = null, sentIn = null,
+                ),
+            ),
+        )
+        wallet.saveFiles()
+        assertFalse(follow.received(frame(101, shielded = mapOf("commitments" to "", "nullifiers" to "ab".repeat(7)))))
+        assertEquals("spent in memory", listOf(0L), w.state.coins[0].spentEntries)
+        storage.failingSuffix = "/wallet.json"
+        try {
+            wallet.saveFiles()
+            fail("the state's write did not fail")
+        } catch (error: WalletError) {
+            // The process ends here.
+        }
+        storage.failingSuffix = null
+        assertEquals("the nullifier file written", 7, storage.read("${wallet.storagePrefix}/shielded/nullifiers")?.size)
+        val reopened = Wallet.open(server = followServer, secret = followPhrase, storage = storage)
+        assertEquals(1L, reopened.shielded.nullifiersHeld)
+        assertEquals("spent at the next launch", listOf(0L), reopened.shielded.state.coins.firstOrNull()?.spentEntries)
+    }
+
+    /**
+     * An unreadable frame during a sync asks for a catch-up; the sync then writes the heights it left: the catch-up
+     * outlasts that write, and the files are out of step after `synced` (spec 00105, C2).
+     */
+    @Test
+    fun testACatchUpAskedForDuringASyncOutlastsItsWrite() {
+        val (wallet, follow) = wallet()
+        follow.syncStarted()
+        assertFalse(follow.received("{\"type\":\"height\",\"messages\":{\"topic\":\"shielded.generations\"}}"))
+        assertEquals("unreadable", follow.socketView.log.lastOrNull()?.type)
+        wallet.filesAt = FilesAt(100, 100)
+        follow.synced()
+        assertFalse(follow.inStep)
+        assertNull(follow.status.shieldedHeight)
+    }
+
+    /**
+     * A frame that waits during a sync, then an unreadable one: after the sync the waiting frame is applied first, at the
+     * heights the sync wrote, and the catch-up comes after it (spec 00105, C2).
+     */
+    @Test
+    fun testAFrameHeldBeforeAnUnreadableOneIsAppliedBeforeTheCatchUp() {
+        val (wallet, follow) = wallet()
+        follow.syncStarted()
+        wallet.filesAt = FilesAt(100, 100)
+        assertFalse(follow.received(frame(101)))
+        assertFalse(follow.received("{\"type\":\"height\",\"messages\":{\"topic\":\"shielded.generations\"}}"))
+        follow.synced()
+        assertEquals(
+            listOf(SocketOutcome.applied, SocketOutcome.applied),
+            follow.socketView.log.firstOrNull { it.height == 101L }?.messages?.map { it.outcome },
+        )
+        assertEquals(101L, wallet.heightSeen)
+        assertFalse(follow.inStep)
+        assertNull(follow.status.shieldedHeight)
+    }
+
+    /**
+     * Frames wait during a sync; Stop; the sync ends: none of them is applied after Stop, and the heights stay where the
+     * sync left them (spec 00105, C3).
+     */
+    @Test
+    fun testFramesHeldWhenFollowingStopsAreNotAppliedAfter() {
+        val (wallet, follow) = wallet()
+        follow.syncStarted()
+        assertFalse(follow.received(frame(101)))
+        assertEquals(
+            listOf(SocketOutcome.waitingForTheWallet, SocketOutcome.waitingForTheWallet),
+            follow.socketView.log.lastOrNull()?.messages?.map { it.outcome },
+        )
+        follow.stop()
+        follow.synced()
+        assertEquals(100L, wallet.filesAt.shielded)
+        assertEquals(100L, wallet.filesAt.dust)
+        assertEquals(
+            listOf(SocketOutcome.waitingForTheWallet, SocketOutcome.waitingForTheWallet),
+            follow.socketView.log.lastOrNull()?.messages?.map { it.outcome },
+        )
+    }
+
     // The socket's loop.
 
     /** A socket the test opens and feeds: its events are the test's, what the follower sends is kept. */
@@ -196,6 +311,16 @@ class FollowTests {
         fun view(): SocketView = follow.socketView
 
         fun stop() = follow.stop()
+
+        fun syncStarted() = follow.syncStarted()
+
+        /** The end of a sync that left the files at `height`: its write of the heights, then `synced`. */
+        fun synced(height: Long) {
+            follow.wallet.filesAt = FilesAt(height, height)
+            follow.synced()
+        }
+
+        fun inStep(): Boolean = follow.inStep
     }
 
     private suspend fun until(what: String, condition: () -> Boolean) {
@@ -243,5 +368,36 @@ class FollowTests {
         assertEquals(SocketState.stopped, owner.view().state)
         delay(400)
         assertNull(owner.socket(2))
+    }
+
+    /**
+     * The connection ends and a new one is acknowledged while a sync runs: the catch-up the acknowledgement asks for
+     * outlasts the sync's write of the heights it left, and the files are out of step after `synced` (spec 00105, C2).
+     */
+    @Test
+    fun testACatchUpAfterAReconnectDuringASyncOutlastsItsWrite(): Unit = runBlocking {
+        val wallet = Wallet.open(server = followServer, secret = followPhrase, storage = MemoryStorage())
+        val follow = wallet.follow()
+        wallet.filesAt = FilesAt(100, 100)
+        val owner = Owner(follow)
+        val loop = launch { owner.run(reconnectSeconds = 0.05) }
+        val subscribed = "{\"type\":\"subscribed\",\"topics\":[\"shielded.generations\",\"dust.generations\"],\"height\":\"100\"}"
+        until("a socket opened") { owner.socket(0) != null }
+        val first = unwrap(owner.socket(0))
+        first.yield(TopicSocketEvent.opened)
+        first.yield(TopicSocketEvent.message(subscribed))
+        until("connected") { owner.view().state == SocketState.connected }
+        owner.syncStarted()
+        first.yield(TopicSocketEvent.closed)
+        first.finish()
+        until("a second socket") { owner.socket(1) != null }
+        val second = unwrap(owner.socket(1))
+        second.yield(TopicSocketEvent.opened)
+        second.yield(TopicSocketEvent.message(subscribed))
+        until("connected again") { owner.view().state == SocketState.connected }
+        owner.synced(100)
+        assertFalse("the reconnect's catch-up stands", owner.inStep())
+        owner.stop()
+        loop.join()
     }
 }

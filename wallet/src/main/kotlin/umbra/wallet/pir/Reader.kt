@@ -184,6 +184,39 @@ private fun uint32(value: Long): UInt {
 }
 
 /**
+ * The PIR client of one table, as `readRecords` uses it: the Rust library's `PsClient`, or a test's stand-in. Closed when
+ * the read ends.
+ */
+internal interface PirTable : AutoCloseable {
+    /** A request for `row`: its bytes, and what `decode` takes back with the request's answer (closed once decoded). */
+    fun request(row: Long): Pair<ByteArray, AutoCloseable>
+
+    /** The row's cells, `u16` little-endian, from the answer to the request whose state is `state`. */
+    fun decode(state: AutoCloseable, answer: ByteArray): ByteArray
+}
+
+/** Makes the client of a table of `rows` rows and `cols` columns from its masks file. */
+internal typealias PirTables = (rows: Long, cols: Long, masks: ByteArray) -> PirTable
+
+/** The Rust library's `PsClient`. */
+private class RustPirTable(private val client: PsClient) : PirTable {
+    override fun request(row: Long): Pair<ByteArray, AutoCloseable> {
+        val built = client.request(row = uint32(row))
+        return Pair(built.bytes(), built)
+    }
+
+    override fun decode(state: AutoCloseable, answer: ByteArray): ByteArray {
+        val request = state as? PsRequest ?: throw WalletError("not a request of this table")
+        return client.decode(request = request, answer = answer)
+    }
+
+    override fun close() = client.close()
+}
+
+/** The clients every read uses but a test's. */
+internal val rustPirTables: PirTables = { rows, cols, masks -> RustPirTable(PsClient(rows = uint32(rows), cols = uint32(cols), masks = masks)) }
+
+/**
  * Reads the records of `keys` of `name` at the manifest's height. Each record is `recordBytes` long and lies where
  * `placeKey` puts its key. Every padding but `none` sends at least one call, also with nothing to read. The Rust
  * library's clients and requests are closed when the read ends, its requests' once their call is decoded.
@@ -209,16 +242,16 @@ suspend fun readRecords(
     val reads = places.map { RowRead(table = it.second.table, row = it.second.row) }
     val plans = planPadded(manifest, name, reads = reads, padding = options.padding).take(options.maxCalls.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
     val records = HashMap<Long, ByteArray>()
-    val clients = HashMap<Long, PsClient>()
+    val clients = HashMap<Long, PirTable>()
     val served = t.cols / manifest.profile.ring
     val held = manifest.blocksToDownload(name)
-    fun tableClient(table: Long): PsClient {
+    fun tableClient(table: Long): PirTable {
         clients[table]?.let { return it }
         // A name with no record lists no masks: its call is dummies alone, built against masks of zeros, never decoded.
         val blocks = (0 until served).map { b ->
             if (held == 0L) ByteArray(blockMasksBytes) else masks[maskKey(name, table, b)] ?: throw WalletError("no masks held of $name $table/$b")
         }
-        val c = PsClient(rows = uint32(t.rows), cols = uint32(t.cols), masks = MasksFile.file(rows = t.rows, blocks = blocks))
+        val c = client.pirTables(t.rows, t.cols, MasksFile.file(rows = t.rows, blocks = blocks))
         clients[table] = c
         return c
     }
@@ -227,12 +260,11 @@ suspend fun readRecords(
         for (plan in plans) {
             val requestBytes = plan.layout.requestBytes
             val body = ByteArray(Math.toIntExact(plan.layout.bodyBytes))
-            val states = ArrayList<PsRequest>()
+            val states = ArrayList<AutoCloseable>()
             try {
                 for ((i, request) in plan.requests.withIndex()) {
-                    val built = tableClient(request.table).request(row = uint32(request.row))
-                    states.add(built)
-                    val bytes = built.bytes()
+                    val (bytes, state) = tableClient(request.table).request(row = request.row)
+                    states.add(state)
                     if (bytes.size.toLong() != requestBytes) {
                         throw WalletError("a request to $name is ${bytes.size} bytes, not $requestBytes")
                     }
@@ -244,7 +276,7 @@ suspend fun readRecords(
                 for ((i, a) in splitAnswers(plan, answer = answer).withIndex()) {
                     if (!a.real) continue
                     rows += 1
-                    val decoded = tableClient(a.table).decode(request = states[i], answer = a.answer)
+                    val decoded = tableClient(a.table).decode(states[i], answer = a.answer)
                     val cells = cellsOf(decoded)
                     for ((key, place) in places) {
                         if (place.table == a.table && place.row == a.row) {

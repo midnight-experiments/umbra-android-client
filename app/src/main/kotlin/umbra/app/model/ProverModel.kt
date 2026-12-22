@@ -266,6 +266,17 @@ class ProverModel(context: Context) {
     }
 
     /**
+     * Logout: every request forgotten, here and in the prover, with what they proved; one proving is dropped when it
+     * ends, and its end adds nothing here (`changed` finds no request).
+     */
+    fun forget() {
+        prover.forget()
+        requests = emptyList()
+        proofCounts.clear()
+        testKinds.clear()
+    }
+
+    /**
      * A transfer's unproved transaction, proved with the threads set, or at the proof server `server` (its base URL)
      * when one is given, after the requests made before it. The prover clears it when the request ends; the result is the
      * request's (`ended`), never written anywhere.
@@ -315,7 +326,7 @@ class ProverModel(context: Context) {
 
     /**
      * A dApp's fee intent (`unproven`, a secret) proved at `server` and bound without sealing (Decision 1): the Rust
-     * library's requests for it (a Dust spend's proof), posted to the server's `/prove`, and the answers bound as
+     * library's requests for it (each Dust spend's proof), posted to the server's `/prove`, and the answers bound as
      * `proveUnsealed` gives them in the app, which `sealDappBalance` takes. The bodies are zeroed once every request has
      * ended, and the library's own copies when its requests are closed.
      */

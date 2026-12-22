@@ -281,11 +281,11 @@ private fun amount(review: SendReview) {
         Modifier.testTag("review-amount").semantics(mergeDescendants = true) {},
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        FittingText(
-            units(review.amount, t.decimals),
-            TextStyle(fontSize = 34.sp, lineHeight = 41.sp, fontWeight = FontWeight.SemiBold).digits(),
-            minScale = 0.5f,
-            modifier = Modifier.alignByBaseline().weight(1f, fill = false),
+        // Every digit, on as many lines as it takes.
+        Text(
+            reviewUnits(review.amount, t.decimals),
+            Modifier.alignByBaseline().weight(1f, fill = false),
+            style = TextStyle(fontSize = 34.sp, lineHeight = 41.sp, fontWeight = FontWeight.SemiBold).digits(),
         )
         Text(t.symbol, Modifier.alignByBaseline(), style = Fonts.title3)
     }
@@ -300,10 +300,10 @@ private fun figures(review: SendReview, withAmount: Boolean = true) {
             PairRow(name = "To", value = shortAddress(review.to), mono = true)
             PairRow(
                 name = "Outputs spent",
-                value = "${plural(review.outputs.size, "output")} of ${units(review.outputs.fold("0") { sum, output -> addDecimal(sum, output.value) }, t.decimals)}",
+                value = "${plural(review.outputs.size, "output")} of ${reviewUnits(review.outputs.fold("0") { sum, output -> addDecimal(sum, output.value) }, t.decimals)}",
                 valueID = "review-outputs",
             )
-            PairRow(name = "Change back to this wallet", value = review.change?.let { units(it, t.decimals) } ?: "none", valueID = "review-change")
+            PairRow(name = "Change back to this wallet", value = review.change?.let { reviewUnits(it, t.decimals) } ?: "none", valueID = "review-change")
             PairRow(name = "Outputs synced to", value = "height ${int(review.rootHeight)}")
             PairRow(name = "Signed with", value = "this wallet's unshielded key")
         }
@@ -313,10 +313,10 @@ private fun figures(review: SendReview, withAmount: Boolean = true) {
             PairRow(name = "To", value = shortAddress(review.to), mono = true)
             PairRow(
                 name = "Coins spent",
-                value = "${plural(review.inputs.size, "coin")} of ${units(review.inputs.fold("0") { sum, input -> addDecimal(sum, input.value) }, t.decimals)}",
+                value = "${plural(review.inputs.size, "coin")} of ${reviewUnits(review.inputs.fold("0") { sum, input -> addDecimal(sum, input.value) }, t.decimals)}",
                 valueID = "review-coins",
             )
-            PairRow(name = "Change back to this wallet", value = review.change?.let { units(it, t.decimals) } ?: "none", valueID = "review-change")
+            PairRow(name = "Change back to this wallet", value = review.change?.let { reviewUnits(it, t.decimals) } ?: "none", valueID = "review-change")
             PairRow(name = "Root stated", value = "of height ${int(review.rootHeight)}")
         }
     }
@@ -338,11 +338,11 @@ private fun reviewForm(review: SendReview) {
         FormSection(header = { Text(if (review.kind == SendKind.unshielded) "The outputs it would spend" else "The coins it would spend") }) {
             if (review.kind == SendKind.unshielded) {
                 review.outputs.forEachIndexed { i, output ->
-                    key(i) { PairRow(name = "Output ${int(output.outputNo)} of ${output.intentHash.take(12)}…", value = units(output.value, t.decimals)) }
+                    key(i) { PairRow(name = "Output ${int(output.outputNo)} of ${output.intentHash.take(12)}…", value = reviewUnits(output.value, t.decimals)) }
                 }
             } else {
                 for (input in review.inputs) {
-                    key(input.position) { PairRow(name = "Coin at position ${int(input.position)}", value = units(input.value, t.decimals)) }
+                    key(input.position) { PairRow(name = "Coin at position ${int(input.position)}", value = reviewUnits(input.value, t.decimals)) }
                 }
             }
         }

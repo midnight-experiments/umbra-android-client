@@ -12,7 +12,8 @@
 //   spent now) and its Dust.
 // - `--receiver`: a sync, then the wallet's shielded address and its balance of `--token` (of every token without
 //   one); with `--expect`, it exits 1 unless that balance is VALUE (the receipt's check).
-// - The send, in the steps of the app's Send now (`TransferModel`): a sync; the unproved transaction of `--amount` base
+// - The send, in the steps of the app's Send now (`TransferModel`): a sync; the syncs for the paths of the coins and
+//   the Dust the transfer uses, when one is not synced (Decision 8 of spec 00105); the unproved transaction of `--amount` base
 //   units of `--token` to `--to`, which must not be the wallet's own address; the node's genesis and its Zswap root at
 //   the coins' height; the proofs, with the Rust library's prover, the proving material downloaded from the folder
 //   `--material` through a local stand-in source and checked against the ledger's hashes; the node's verdict, asked
@@ -49,6 +50,7 @@ import umbra.wallet.MaterialStore
 import umbra.wallet.MemoryStorage
 import umbra.wallet.NoSubmissionSocket
 import umbra.wallet.NodeConnection
+import umbra.wallet.NotSynced
 import umbra.wallet.OkHttpTopicSocket
 import umbra.wallet.Prover
 import umbra.wallet.ProvingState
@@ -201,6 +203,14 @@ private fun run(o: Options): Int = runBlocking {
             return@runBlocking 1
         }
         val request = TransferRequest(tokenType = umbra.client.Bytes.fromHex(token, length = 32), amount = amount, to = to)
+        // Every coin and Dust chain the draft uses synced before it, as the app's step Paths (Decision 8 of spec 00105).
+        try {
+            val syncs = wallet.syncFor(request)
+            if (syncs > 0) say("$syncs sync(s) for the paths of the coins and Dust the transfer uses")
+        } catch (e: NotSynced) {
+            say("the coins this transfer uses could not be synced: ${e.message}; nothing was drafted")
+            return@runBlocking 1
+        }
         val sockets = ArrayList<NoSubmissionSocket>()
 
         // One answer of the node within `nodeAnswer`, on a connection whose socket refuses a submission's method.
@@ -225,10 +235,11 @@ private fun run(o: Options): Int = runBlocking {
                 var proved: ByteArray? = null
                 try {
                     val r = drafted.review
-                    val proofs = r.inputs.size + (if (r.change == null) 1 else 2) + 1
+                    // One a coin spent, one a new coin, one a Dust chain that pays the fee (spec 00105, F1).
+                    val proofs = r.inputs.size + (if (r.change == null) 1 else 2) + r.feeChains.size
                     say(
                         "drafted: $amount of $token to $to; ${r.inputs.size} coin(s) spent, change ${r.change ?: "none"}, fee ${dustText(r.fee)} DUST " +
-                            "from Dust chain ${r.feeChain}, good until ${isoString(milliseconds = r.goodUntil.toLong() * 1000)}, root of height ${r.rootHeight}",
+                            "from Dust chains ${r.feeChains.joinToString { "${it.chain}" }}, good until ${isoString(milliseconds = r.goodUntil.toLong() * 1000)}, root of height ${r.rootHeight}",
                     )
 
                     // 2. The node's genesis, and its Zswap root at the coins' height.
@@ -297,7 +308,7 @@ private fun run(o: Options): Int = runBlocking {
                     }
                     val base = linkedMapOf<String, Any?>(
                         "spec" to "00100 SC-005", "from" to own, "to" to to, "token" to token, "amount" to amount, "fee" to r.fee,
-                        "feeChain" to r.feeChain.toString(), "hash" to hash, "submittedAt" to isoString(milliseconds = currentMilliseconds()),
+                        "feeChains" to r.feeChains.joinToString(",") { "${it.chain}" }, "hash" to hash, "submittedAt" to isoString(milliseconds = currentMilliseconds()),
                     )
                     write(base + ("status" to "submitting"))
                     val submittedAt = System.nanoTime()

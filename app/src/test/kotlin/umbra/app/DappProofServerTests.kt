@@ -10,7 +10,9 @@
 // are empty); the counter's check goes to its `/check` (the stand-in answers as a proof server answers that check:
 // three transcript checks with no value) and its proof to its `/prove`, with the page's key material in the body. The
 // prover's requests are all the server's, and no material or circuit parameters file was written. Nothing reaches a
-// node: the transaction is handed back, not submitted.
+// node: the transaction is handed back, not submitted. The fixture's Dust chain waits for its paths
+// (`-UmbraUITestPathsWait`): the fee is drafted after a sync for them (Decision 8 of spec 00105), as the iOS app's
+// counter test in `DappUITests` does.
 //
 // Android's own, as the web wallet's: the iOS app proves on the device only.
 
@@ -121,7 +123,7 @@ class DappProofServerTests : WalletUITest() {
     fun testADappsFeeAndCircuitAreProvedAtTheProofServer() {
         val server = StandInProofServer()
         try {
-            launchTransferFixture()
+            launchTransferFixture(extra = listOf("-UmbraUITestPathsWait"))
             val closed = ServerSocket(0).use { it.localPort }
             setAddress("address-material", "http://127.0.0.1:$closed/")
             chooseProver("External proof server")

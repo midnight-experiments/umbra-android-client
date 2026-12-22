@@ -9,6 +9,7 @@ package umbra.wallet
 import umbra.client.Bytes
 import umbra.client.JSONNumber
 import umbra.client.JSONValue
+import uniffi.ps_client.DustFee
 import uniffi.ps_client.TransferReview
 
 private fun hexList(list: List<ByteArray>): JSONValue = JSONValue.array(list.map { JSONValue.string(Bytes.hex(it)) })
@@ -21,63 +22,66 @@ private fun str(value: String): JSONValue = JSONValue.string(value)
 
 private fun obj(vararg members: Pair<String, JSONValue>): JSONValue = JSONValue.`object`(members.toList())
 
+/** A chain's coin, Night record, both paths and roots, the height, block time and Dust parameters, as a draft takes them. */
+val DustFee.json: JSONValue
+    get() = obj(
+        "coin" to obj(
+            "initialValue" to str(coin.initialValue), "owner" to str(Bytes.hex(coin.owner)), "nonce" to str(Bytes.hex(coin.nonce)),
+            "seq" to int(coin.seq.toLong()), "ctime" to int(coin.ctime), "backingNight" to str(Bytes.hex(coin.backingNight)),
+            "mtIndex" to int(coin.mtIndex),
+        ),
+        "generationInfo" to obj(
+            "value" to str(generationInfo.value), "owner" to str(Bytes.hex(generationInfo.owner)),
+            "nonce" to str(Bytes.hex(generationInfo.nonce)), "dtime" to (generationInfo.dtime?.let { int(it) } ?: JSONValue.`null`),
+        ),
+        "generationIndex" to int(generationIndex),
+        "commitmentSiblings" to hexList(commitmentSiblings),
+        "generationSiblings" to hexList(generationSiblings),
+        "commitmentRoot" to str(Bytes.hex(commitmentRoot)),
+        "generationRoot" to str(Bytes.hex(generationRoot)),
+        "height" to int(height),
+        "blockTime" to int(blockTime),
+        "parameters" to obj(
+            "nightDustRatio" to str(parameters.nightDustRatio.toString()),
+            "generationDecayRate" to int(parameters.generationDecayRate.toLong()),
+            "dustGracePeriodSeconds" to str(parameters.dustGracePeriodSeconds.toString()),
+        ),
+    )
+
+/** A chain that can pay: its generation index, its value at the declared time, that time and the height. */
+val FeeChain.json: JSONValue
+    get() = obj("index" to int(chain.index), "value" to str(value), "ctime" to int(ctime), "height" to int(height))
+
 /**
- * The inputs as JSON: the request, the coins chosen and their paths, the root and its height, the chain that pays with
- * its coin, its Night record and both paths and roots, the grace period's end, the time. The ledger parameters are left
- * to the caller (the same for every transfer of a sync).
+ * The inputs as JSON: the request, the coins chosen and their paths, the root and its height, the chains that can pay,
+ * each with its coin, Night record and both paths and roots, the grace period's end, the time. The ledger parameters are
+ * left to the caller (the same for every transfer of a sync).
  */
 val TransferInputs.json: JSONValue
-    get() {
-        val d = dust
-        return obj(
-            "request" to obj("type" to str(Bytes.hex(request.tokenType)), "amount" to str(request.amount), "to" to str(request.to)),
-            "coins" to JSONValue.array(
-                coins.map { c ->
-                    obj("position" to int(c.position), "value" to str(c.value), "commitment" to str(c.commitment), "nullifier" to str(c.nullifier))
-                },
-            ),
-            "paths" to JSONValue.array(
-                paths.map { p ->
-                    obj("position" to int(p.position), "siblings" to JSONValue.array(p.siblings.map { str(Bytes.hex(it)) }), "root" to str(Bytes.hex(p.root)))
-                },
-            ),
-            "root" to str(Bytes.hex(shielded.root)),
-            "rootHeight" to int(shielded.height),
-            "feeChain" to obj(
-                "index" to int(feeChain.chain.index), "value" to str(feeChain.value), "ctime" to int(feeChain.ctime),
-                "height" to int(feeChain.height),
-            ),
-            "dust" to obj(
-                "coin" to obj(
-                    "initialValue" to str(d.coin.initialValue), "owner" to str(Bytes.hex(d.coin.owner)), "nonce" to str(Bytes.hex(d.coin.nonce)),
-                    "seq" to int(d.coin.seq.toLong()), "ctime" to int(d.coin.ctime), "backingNight" to str(Bytes.hex(d.coin.backingNight)),
-                    "mtIndex" to int(d.coin.mtIndex),
-                ),
-                "generationInfo" to obj(
-                    "value" to str(d.generationInfo.value), "owner" to str(Bytes.hex(d.generationInfo.owner)),
-                    "nonce" to str(Bytes.hex(d.generationInfo.nonce)), "dtime" to (d.generationInfo.dtime?.let { int(it) } ?: JSONValue.`null`),
-                ),
-                "generationIndex" to int(d.generationIndex),
-                "commitmentSiblings" to hexList(d.commitmentSiblings),
-                "generationSiblings" to hexList(d.generationSiblings),
-                "commitmentRoot" to str(Bytes.hex(d.commitmentRoot)),
-                "generationRoot" to str(Bytes.hex(d.generationRoot)),
-                "height" to int(d.height),
-                "blockTime" to int(d.blockTime),
-                "parameters" to obj(
-                    "nightDustRatio" to str(d.parameters.nightDustRatio.toString()),
-                    "generationDecayRate" to int(d.parameters.generationDecayRate.toLong()),
-                    "dustGracePeriodSeconds" to str(d.parameters.dustGracePeriodSeconds.toString()),
-                ),
-            ),
-            "goodUntil" to int(goodUntil),
-            "now" to int(now),
-        )
-    }
+    get() = obj(
+        "request" to obj("type" to str(Bytes.hex(request.tokenType)), "amount" to str(request.amount), "to" to str(request.to)),
+        "coins" to JSONValue.array(
+            coins.map { c ->
+                obj("position" to int(c.position), "value" to str(c.value), "commitment" to str(c.commitment), "nullifier" to str(c.nullifier))
+            },
+        ),
+        "paths" to JSONValue.array(
+            paths.map { p ->
+                obj("position" to int(p.position), "siblings" to JSONValue.array(p.siblings.map { str(Bytes.hex(it)) }), "root" to str(Bytes.hex(p.root)))
+            },
+        ),
+        "root" to str(Bytes.hex(shielded.root)),
+        "rootHeight" to int(shielded.height),
+        "feeChains" to JSONValue.array(feeChains.map { it.json }),
+        "dust" to JSONValue.array(dust.map { it.json }),
+        "goodUntil" to int(goodUntil),
+        "now" to int(now),
+    )
 
 /**
  * The review as JSON, the names of the Rust library's record (the web wallet's `TransferReview` figures and what
- * `shieldedTransfer` and `payFeeWithDust` return beside them).
+ * `shieldedTransfer` and `payFeeWithDust` return beside them): `feeRounds` the choice's passes, `feeChains` the chains
+ * that pay in the order taken, each with what it pays.
  */
 val TransferReview.json: JSONValue
     get() = obj(
@@ -89,6 +93,7 @@ val TransferReview.json: JSONValue
         "change" to (change?.let { str(it) } ?: JSONValue.`null`),
         "changeCommitment" to (changeCommitment?.let { str(Bytes.hex(it)) } ?: JSONValue.`null`),
         "rootHeight" to int(rootHeight), "root" to str(Bytes.hex(root)),
-        "fee" to str(fee), "feeRounds" to int(feeRounds.toLong()), "feeChain" to int(feeChain),
+        "fee" to str(fee), "feeRounds" to int(feeRounds.toLong()),
+        "feeChains" to JSONValue.array(feeChains.map { obj("chain" to int(it.chain), "pays" to str(it.pays)) }),
         "dustHeight" to int(dustHeight), "dustTime" to int(dustTime), "goodUntil" to int(goodUntil), "ttl" to int(ttl),
     )

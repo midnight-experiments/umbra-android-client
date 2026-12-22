@@ -17,6 +17,8 @@ package umbra.wallet
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import umbra.client.Bytes
@@ -307,6 +309,52 @@ class DustTests {
         }
         assertEquals(n, depth)
         assertEquals(n, node.depth)
+    }
+
+    /**
+     * A chain moves on to its next coin only when that coin's path leads to the manifest's root: with the path failed it
+     * stays where it was, its sent mark and last path kept, and waits; with the path, it moves (spec 00105, B2).
+     */
+    @Test
+    fun testAChainMovesOnOnlyWhenItsNextCoinsPathLeadsToTheRoot() {
+        val first = VectorWalk.coin(position = 3, entry = null)
+        val next = Reached(coin = VectorWalk.coin(position = 9, entry = 0), commitment = ByteArray(0), next = emptyList(), depth = 1)
+        val held = listOf(ByteArray(32) { 1 })
+        val chain = DustChain(
+            index = 0, record = ByteArray(64), first = first, last = first, steps = 0, status = DustChainStatus.checked, commitmentPathHeight = 5,
+            generationPathHeight = null, commitmentPath = held, generationPath = null, sentIn = "aa",
+        )
+        val (failed, failedMoved) = stepChain(chain, at = next, status = DustChainStatus.checked, path = null, height = 6)
+        assertFalse(failedMoved)
+        assertEquals("not moved on", first, failed.last)
+        assertEquals(0, failed.steps)
+        assertEquals("its sent mark kept", "aa", failed.sentIn)
+        assertTrue(sameByteLists(held, failed.commitmentPath))
+        assertEquals(5L, failed.commitmentPathHeight)
+        assertEquals("checked again at the next sync", DustChainStatus.waiting, failed.status)
+
+        val path = listOf(ByteArray(32) { 2 })
+        val (passed, passedMoved) = stepChain(chain, at = next, status = DustChainStatus.checked, path = path, height = 6)
+        assertTrue(passedMoved)
+        assertEquals(next.coin, passed.last)
+        assertEquals(1, passed.steps)
+        assertNull(passed.sentIn)
+        assertTrue(sameByteLists(path, passed.commitmentPath))
+        assertEquals(6L, passed.commitmentPathHeight)
+        assertEquals(DustChainStatus.checked, passed.status)
+    }
+
+    /** The Dust half's snapshot holds the height a chain waits from: a pass that fails and goes back keeps it (spec 00105, B6). */
+    @Test
+    fun testTheSnapshotKeepsTheHeightAChainWaitsFrom() {
+        val wallet = Wallet.open(server = followServer, secret = followPhrase, storage = MemoryStorage())
+        val d = unwrap(wallet.dust)
+        d.toCheckSince = 100
+        val before = d.snapshot()
+        // What a private read does before its save, which then fails.
+        d.toCheckSince = null
+        d.restore(before)
+        assertEquals(100L, d.toCheckSince)
     }
 
     /** The journal puts back every key a sync wrote or deleted, byte for byte, and nothing after a commit. */

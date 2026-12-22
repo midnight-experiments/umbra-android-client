@@ -6,6 +6,9 @@
 // the confirmation, Cancel, nothing of the wallet left in the app's folder, no key in the Keystore and no encrypted words
 // in the no-backup folder, a new launch that opens no wallet and keeps Config's settings, the same words again.
 //
+// `testLogoutForgetsTheProofs` (spec 00105, E2): a transfer from the transfer fixture (`SendUITests.kt`'s stand-ins),
+// Logout, and a wallet opened again in the same session: Details lists no proof.
+//
 // Ported from the iOS wallet's App/UmbraWalletAppUITests/LogoutUITests.swift.
 
 package umbra.app
@@ -177,5 +180,41 @@ class LogoutUITests : WalletUITest() {
         assertTrue(header.label, header.label.startsWith("Last full sync, "))
         println("LOGOUT ${before.size} stores of one wallet before; after Logout no file, no Keystore key, no encrypted words; " +
             "a new launch opened no wallet and kept the server; the same words opened it again: ${header.label}")
+    }
+
+    /**
+     * Spec 00105, E2: after a transfer and a Logout, a wallet opened again in the same app session, with no relaunch,
+     * lists none of the proofs. (The transfer's reset at Logout shows nowhere: Send resets it as it opens.) The transfer
+     * fixture and the Send tests' stand-ins (`SendUITests.kt`).
+     */
+    @Test
+    fun testLogoutForgetsTheProofs() {
+        assumeTrue(
+            "NODE_STAND_IN, NODE_LOG and MATERIAL_STAND_IN: run scripts/app-stand-in-tests.sh",
+            nodeStandIn.isNotEmpty() && nodeLog.isNotEmpty() && materialStandIn.isNotEmpty(),
+        )
+        launchTransferFixture()
+        configureSending("/accept")
+        reviewTransfer(amount = "1500000")
+        materialFromTheReview()
+        val outcome = sendNow(prefix = "logout-")
+        assertTrue(outcome, outcome.startsWith("Accepted: finalized in block 1,001."))
+        el("send-close").tap()
+        openProver()
+        val proveTests = el("prover-prove-tests")
+        centre(proveTests)
+        val request = el("prover-request-0")
+        assertTrue("the transfer's proof listed", request.exists)
+        record("logout.txt", "proofs before Logout\t${request.label}")
+
+        logout()
+        el("create-wallet").tap()
+        assertTrue("a wallet opened again, in the same session", el(fixtureToken).waitForExistence(30.0))
+        openProver()
+        centre(proveTests)
+        assertTrue(proveTests.exists)
+        assertFalse("no proof listed after Logout", el("prover-request-0").exists)
+        shot("logout-no-proofs")
+        record("logout.txt", "after Logout\tno proof listed")
     }
 }

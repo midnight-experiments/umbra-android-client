@@ -79,11 +79,13 @@ class SendLiveTests {
             val type = view.balances.map { it.type }.maxByOrNull { spendable(wallet.shielded, type = it).size }
             assumeTrue("wallet $who holds a token it can spend now", type != null && spendable(wallet.shielded, type = type).isNotEmpty())
             val request = TransferRequest(tokenType = umbra.client.Bytes.fromHex(type!!, length = 32), amount = "1", to = view.addresses.shielded)
+            // Every coin and Dust chain the draft uses synced before it (Decision 8 of spec 00105).
+            wallet.syncFor(request)
             val started = System.nanoTime()
             val drafted = wallet.draft(request, now = (currentMilliseconds() / 1000).toULong())
             val draftMs = (System.nanoTime() - started) / 1_000_000
             val r = drafted.review
-            val proofs = r.inputs.size + (if (r.change == null) 1 else 2) + 1
+            val proofs = r.inputs.size + (if (r.change == null) 1 else 2) + r.feeChains.size
             var proved: ByteArray? = null
             try {
                 // 3. The node's genesis, and its Zswap root at the coins' height.
@@ -121,7 +123,7 @@ class SendLiveTests {
                         assertEquals("messages calling a submission", 0, sockets.sumOf { it.refused.get() })
                         println(
                             "SEND-LIVE wallet $who at height ${r.rootHeight}: ${r.inputs.size} coin(s) of ${type.take(8)}… spent for 1, " +
-                                "change ${if (r.change == null) "none" else "back"}, fee ${dustText(r.fee)} DUST from Dust chain ${r.feeChain}, built in $draftMs ms; " +
+                                "change ${if (r.change == null) "none" else "back"}, fee ${dustText(r.fee)} DUST from Dust chains ${r.feeChains.joinToString { "${it.chain}" }}, built in $draftMs ms; " +
                                 "the node's genesis and root equal the wallet's; $proofs proofs in ${"%.2f".format(ended.seconds ?: 0.0)} s " +
                                 "with ${ended.threads} threads, ${ended.peakFootprint?.takeIf { it > 0uL }?.let { "peak ${it shr 20} MiB" } ?: "no footprint read on this system"}, ${proved!!.size} bytes, " +
                                 "hash ${ended.hash?.take(16)}…; the node would take it; nothing submitted",

@@ -52,8 +52,8 @@ data class ChainRow(
  *   are read at it.
  * - The address is Bech32m text of Preprod (`mn_addr_preprod1…`) in a request, a filter and a message; any other form
  *   is refused `400 invalid-request`. Other bytes are `0x` lower-case hex, heights and values decimal strings.
- * - Every row of a route and of a message carries `registeredForDustGeneration`, as the server's do; the wallet does
- *   not read it.
+ * - Every row of a route and of a message carries `registeredForDustGeneration` false, as a server that runs
+ *   `core-dust-generations` gives NIGHT that does not generate Dust; the wallet keeps it.
  * - `since` above the height is refused `400` with the code `since-above-height`; a stand-in that does not serve the
  *   module answers `404` in the core's envelope.
  * - A request that is not of the module goes to `inner`, or is answered `404` in the core's envelope.

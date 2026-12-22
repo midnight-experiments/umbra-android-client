@@ -20,8 +20,8 @@
 //
 // In step with the socket up and nothing due, the wallet sends nothing at all. A message at or below the files' height
 // is already held. The files a message grew are saved within 30 seconds, with the state. The delay is counted from the
-// height a thing was found at, against the latest height the wallet knows (`Wallet.heightSeen`: the topic's frames, and
-// the `X-Umbra-Height` of the answers to its range reads).
+// height a thing was found at, against the latest height the wallet knows (`Wallet.heightSeen`: the topic's frames
+// applied, and the `X-Umbra-Height` of the answers to its range reads).
 //
 // Where the web wallet runs everything on one thread, here a `Follow` and its wallet are driven from one context, their
 // owner's (the app's `WalletModel` on the main thread, or a test's), one call at a time. `run` reads the socket's events
@@ -384,6 +384,12 @@ class Follow internal constructor(internal val wallet: Wallet) {
      */
     var holding: Boolean = false
         private set
+
+    /**
+     * A catch-up asked for while the wallet works (a reconnect, an unreadable frame): made again once its frames are
+     * taken, as the work's own write of the files' heights undoes it (spec 00105, C2).
+     */
+    private var catchUpHeld = false
     private var socket: TopicSocket? = null
 
     /** When the next step or tail read is due, in seconds of `clock`; null while none is (in step with the socket up). */
@@ -489,12 +495,18 @@ class Follow internal constructor(internal val wallet: Wallet) {
         hold()
     }
 
-    /** After such an operation: the messages that waited are taken by the rule, at the heights held. */
-    fun releaseFrames() {
+    /**
+     * After such an operation: the messages that waited are taken by the rule, at the heights held. Returns whether a read
+     * of the unshielded routes made during it, with the frames that waited, covers what the socket brought meanwhile:
+     * false after an event that leaves another read due or lost frames that waited (`unshieldedEpoch`: a subscription
+     * acknowledged, a frame that cannot be read or placed, the socket closed, Stop).
+     */
+    fun releaseFrames(): Boolean {
         holding = false
         tookReads()
         drain()
         schedule(soon = !inStep)
+        return unshieldedEpoch == heldEpoch
     }
 
     /**
@@ -558,8 +570,9 @@ class Follow internal constructor(internal val wallet: Wallet) {
         schedule()
     }
 
-    /** The messages that waited, taken by the rule now. */
+    /** The messages that waited, taken by the rule now; none once stopped. */
     private fun drain() {
+        if (stopped) return
         val taken = waiting
         waiting = emptyList()
         var applied = false
@@ -571,6 +584,11 @@ class Follow internal constructor(internal val wallet: Wallet) {
         if (applied) {
             saveSoon()
             wallet.noteChainsToCheck()
+        }
+        if (catchUpHeld) {
+            catchUpHeld = false
+            catchUp()
+            schedule(soon = true)
         }
         // The unshielded frames that waited: after the read asked for, when one was.
         if (!unshieldedAsked) {
@@ -851,8 +869,7 @@ class Follow internal constructor(internal val wallet: Wallet) {
             // A frame the wallet cannot read is a gap of no known height: the files are out of step until an update at
             // the server's height puts them back.
             gaps += 1
-            wallet.filesAt = FilesAt()
-            missedHeight = null
+            catchUp()
             record(SocketFrameView(at = now, type = "unreadable", bytes = raw.length.toLong(), height = null, messages = emptyList()), raw)
             schedule(soon = true)
             if (unshieldedSubscription == UnshieldedTopicState.subscribed) missedUnshielded(counted = true)
@@ -873,10 +890,7 @@ class Follow internal constructor(internal val wallet: Wallet) {
                 // The WebSocket connected again: a missed height, whatever the files held (nothing is replayed); the update
                 // asks the server its height. The first subscription of files in step: the next message applies, and
                 // nothing is sent.
-                if (subscriptions > 0) {
-                    wallet.filesAt = FilesAt()
-                    missedHeight = null
-                }
+                if (subscriptions > 0) catchUp()
                 subscriptions += 1
                 schedule(soon = true)
             }
@@ -1014,6 +1028,10 @@ class Follow internal constructor(internal val wallet: Wallet) {
         dueAt = null
         unshieldedDueAt = null
         unshieldedAsked = false
+        // The frames that wait are not applied after Stop (spec 00105, C3).
+        waiting = emptyList()
+        unshieldedWaiting = emptyList()
+        unshieldedEpoch += 1
         if (saveAt != null && !holding) {
             saveAt = null
             runCatching { wallet.saveFiles() }
@@ -1129,6 +1147,19 @@ class Follow internal constructor(internal val wallet: Wallet) {
         return null
     }
 
+    /**
+     * The files out of step at no known height: the next update reads them as of the server's height. While the wallet
+     * works, kept until the frames that wait are taken (`drain`), as the work's own write of the heights would undo it.
+     */
+    private fun catchUp() {
+        if (holding) {
+            catchUpHeld = true
+            return
+        }
+        wallet.filesAt = FilesAt()
+        missedHeight = null
+    }
+
     /** A message of `height` not applied while the socket is up: the next update's target, when it is the latest. */
     private fun missed(height: Long?) {
         if (!connected || height == null) return
@@ -1145,7 +1176,6 @@ class Follow internal constructor(internal val wallet: Wallet) {
 
     private fun applyShielded(value: GenerationsMessage): SocketOutcome {
         val w = wallet.shielded
-        wallet.see(value.height)
         place(true, value.height)?.let { return it }
         val commitments = value.added("commitments") ?: ByteArray(0)
         val nullifiers = value.added("nullifiers") ?: ByteArray(0)
@@ -1198,6 +1228,9 @@ class Follow internal constructor(internal val wallet: Wallet) {
         }
         w.state = state
         wallet.filesAt = wallet.filesAt.copy(shielded = value.height)
+        // A frame's height counts as seen once the frame is applied: a gap or a refused frame may name a height no server
+        // reached (spec 00105, B1).
+        wallet.see(value.height)
         return SocketOutcome.applied
     }
 
@@ -1205,7 +1238,6 @@ class Follow internal constructor(internal val wallet: Wallet) {
         val w = wallet.dust ?: return SocketOutcome.notATopicOfThisWallet
         val owner = wallet.keys.dustPublicKey() ?: return SocketOutcome.notATopicOfThisWallet
         val value = message.value
-        wallet.see(value.height)
         place(false, value.height)?.let { return it }
         // The height's spends, as chunks of the file's format holding them alone; each names its first entry, so entries
         // held already (a read of the file past the files' height) are skipped, and an entry past the next one is a gap.
@@ -1250,7 +1282,8 @@ class Follow internal constructor(internal val wallet: Wallet) {
         val changesHeld = state.changesHeld
         if (changes.isNotEmpty() && changesHeld != null) {
             val chains = state.chains.toMutableList()
-            for ((i, record) in records) chains[i] = chains[i].copy(record = record)
+            // The chain's generation path is of the record before: it is dropped, and a spend syncs the chain first.
+            for ((i, record) in records) chains[i] = changeRecord(chains[i], to = record)
             state = state.copy(chains = chains.toList(), changesHeld = changesHeld + changes.size / firstCoinChangeBytes)
         }
         // Kept as entries in memory only (the stored spend file changes only by a read of it), walked at the next sync.
@@ -1276,6 +1309,8 @@ class Follow internal constructor(internal val wallet: Wallet) {
         }
         w.state = state.copy(filesHeight = value.height)
         wallet.filesAt = wallet.filesAt.copy(dust = value.height)
+        // Seen once applied (spec 00105, B1).
+        wallet.see(value.height)
         return SocketOutcome.applied
     }
 }

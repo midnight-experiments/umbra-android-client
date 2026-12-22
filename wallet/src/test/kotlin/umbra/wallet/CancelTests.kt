@@ -167,6 +167,55 @@ class CancelTests {
     }
 
     /**
+     * A sync cancelled while its read of the ledger parameters is held, a transfer recorded whose limit has passed: the
+     * sync is not dated, and the transfer's record and its coin's mark are as they were, in memory and in the store; what
+     * the passes before the parameter read saved stays (spec 00105, B5).
+     */
+    @Test
+    fun testASyncCancelledDuringItsParameterReadNeitherDatesNorSettles(): Unit = runBlocking {
+        val module = StandInShielded(height = 5)
+        val holding = HoldingTransport(ShieldedWithTables(module)) { it.url.path == "/chain/parameters" }
+        val storage = MemoryStorage()
+        val wallet = wallet(module, at = 2, transport = holding, storage = storage)
+        val zeros = "00".repeat(32)
+        wallet.shielded.state = wallet.shielded.state.copy(
+            coins = listOf(
+                WalletCoin(
+                    position = 0, commitment = zeros, nonce = zeros, type = zeros, value = "1", nullifier = "ee".repeat(32), foundAt = 2,
+                    spentEntries = emptyList(), spend = null, cleanReads = emptyList(), pathHeight = null, sentIn = null,
+                ),
+            ),
+        )
+        wallet.record(
+            SentTransfer(
+                hash = "aa", at = "2025-01-01T00:00:00.000Z", type = zeros, amount = "1", to = "someone", fee = "0", feeChains = null,
+                goodUntil = "2025-01-01T00:10:00.000Z", status = SentStatus.submitted, positions = listOf(0), change = null,
+            ),
+        )
+        wallet.markSent("aa", positions = listOf(0), chains = emptyList())
+
+        var result: Result<SyncReport>? = null
+        val sync = launch(Dispatchers.Default) { result = runCatching { wallet.sync() } }
+        waitUntil { holding.waiting == 1 }
+        sync.cancel()
+        sync.join()
+        val ended = result!!
+        ended.onSuccess { fail("a report, not a cancellation: ${it.error ?: "passed"}") }
+        ended.onFailure { assertTrue("$it", it is CancellationException) }
+        assertEquals(1, holding.cancelled)
+        assertNull("not dated", wallet.syncedAt)
+        assertEquals("the record kept", listOf("aa"), wallet.transfers.map { it.hash })
+        assertNull("not settled", wallet.transfers.firstOrNull()?.settled)
+        assertEquals("the mark kept", "aa", wallet.shielded.state.coins.firstOrNull()?.sentIn)
+        val reopened = Wallet.withKeys(server = "http://stand-in", keys = wallet.keys, storage = storage, transport = module.transport)
+        assertEquals(listOf("aa"), reopened.transfers.map { it.hash })
+        assertNull(reopened.transfers.firstOrNull()?.settled)
+        assertEquals("aa", reopened.shielded.state.coins.firstOrNull()?.sentIn)
+        assertEquals("the passes' save stays", 5L, reopened.shielded.state.filesHeight)
+        assertEquals(5L, reopened.shielded.state.manifest?.height)
+    }
+
+    /**
      * A sync whose every read is answered `409 height-ahead` waits before it asks again (30 s here, from the first wait's
      * length); cancelled during that wait, it ends at once with `CancellationException`, the store as it was.
      */

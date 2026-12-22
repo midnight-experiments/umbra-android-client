@@ -64,6 +64,8 @@ import java.util.Locale
 fun ConfigScreen() {
     val model = LocalModel.current
     val connector = LocalConnector.current
+    val prover = LocalProver.current
+    val transfer = LocalTransfer.current
     // Whether Logout's confirmation shows.
     var confirmingLogout by remember { mutableStateOf(false) }
     if (connector.screenShown) {
@@ -87,7 +89,12 @@ fun ConfigScreen() {
                 confirm = "Logout",
                 onConfirm = {
                     confirmingLogout = false
-                    model.launch { logout() }
+                    model.launch {
+                        logout()
+                        // The wallet's proofs and its last transfer go with it.
+                        prover.forget()
+                        transfer.reset()
+                    }
                 },
                 onCancel = { confirmingLogout = false },
             )

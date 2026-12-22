@@ -121,7 +121,7 @@ class DappExportsTests {
                 // The chain's ledger parameters as its server gave them (the seeded wallet keeps none of a sync).
                 val draft = draftDappBalance(
                     keys = wallet.keys, dust = wallet.dust, network = wallet.network,
-                    parameters = SentTransferTests.fixture["sync"]!!["parameters"]!!, transaction = deploy, now = now,
+                    parameters = SentTransferTests.fixture["sync"]!!["parameters"]!!, transaction = deploy, night = emptyList(), now = now,
                 )
                 val started = System.nanoTime()
                 val provedFee = try {
@@ -133,10 +133,13 @@ class DappExportsTests {
                     transaction = deploy, provedFee = provedFee, fee = draft.review.fee, networkId = draft.network,
                     ledgerParameters = draft.ledgerParameters,
                 )
-                checkDappBalance(proved = sealed.transaction, networkId = draft.network, ledgerParameters = draft.ledgerParameters, now = now)
+                checkDappBalance(
+                    keys = wallet.keys, proved = sealed.transaction, night = draft.night, networkId = draft.network,
+                    ledgerParameters = draft.ledgerParameters, now = now,
+                )
                 assertNotNull(sealed.transaction)
                 println(
-                    "DAPP deploy's fee ${draft.review.fee} specks from Dust chain ${draft.review.feeChain}: proved in " +
+                    "DAPP deploy's fee ${draft.review.fee} specks from Dust chains ${draft.review.feeChains.joinToString { "${it.chain}" }}: proved in " +
                         "${"%.2f".format((System.nanoTime() - started) / 1e9)} s, sealed (${sealed.transaction.size} bytes) and checked",
                 )
                 wallet.keys.close()

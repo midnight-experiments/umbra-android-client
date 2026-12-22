@@ -16,11 +16,29 @@
 //   fixed text), synced to the chain's last height. The ledger's checks of an unshielded transfer (`checkWellFormed`)
 //   read no ledger state, so a transfer of them passes those checks, the stand-in node takes it, and the native ledger
 //   verifier would refuse it against the chain's state: those outputs are not in it.
+// - **NIGHT a dApp's allowance counts** (`-UmbraUITestNightRow <row>`, a row as the routes give it, as JSON, with its
+//   `registeredForDustGeneration`): held with those outputs as a topic's frame brings one, with no block time and no
+//   flag (spec 00105, Decisions 10 and 11). The read of what such a row lacks (`readNightRows`) is the live wallet's
+//   (`readNightFields`), against routes of the fixture's own that give the row whole (it reads no server);
+//   `-UmbraUITestNightRowsFail` makes them answer `500`, as a server that fails.
 // - **Its sync** reads no server: it is where "the height that holds a transfer arrives". For each transfer the node put
 //   in a block whose coins or unshielded outputs are not seen spent yet, it marks them spent at that height, adds the
 //   change as a new coin or output of the wallet's, and moves the Dust chain past the spend; then the wallet settles its
 //   transfers as after any sync and its read of the unshielded routes (`settleSent`). A refused transfer, or one never
 //   put in a block, changes nothing.
+// - **A write refused** (`-UmbraUITestRefuseWrite <which>`): its store refuses one of a transfer's writes, as a full disk
+//   would: `record`, the record written before the submission; `marks`, the marks at the node's first status;
+//   `status`, the record's "submitted" after them. Once only; every other write goes through.
+// - **Paths that wait** (`-UmbraUITestPathsWait`): the coins and the Dust chain a draft uses are not synced, as a live
+//   wallet's whose groups did not fit the last sync's calls (Decision 8 of spec 00105), until a sync for their paths
+//   (`syncFor`, the transfer's step Paths, the connector's draft): before it, `notSynced` names them and a draft
+//   refuses "sync again". Once per launch. With `-UmbraUITestPathsSyncFails` too, that sync never passes: `syncFor`
+//   throws `NotSynced` after the bound's 3 syncs, the last failed, as a live wallet's behind a server that keeps
+//   failing; with `-UmbraUITestPathsHeldMessage` as well, the paths are read by the time it throws, as what a message
+//   held during those syncs changes once applied (the chosen coin spent, others synced). `-UmbraUITestPathsSyncs <n>`:
+//   the n-th sync passes (1 by default). `-UmbraUITestPathsWaitAgain`: once passed, the paths wait again at the second
+//   check after it, which is step Build's (the first is step Paths' own), as a Night record a message applied between
+//   the two steps rewrites.
 //
 // Ported from the iOS wallet's App/UmbraWalletApp/Model/TransferFixture.swift.
 
@@ -37,34 +55,47 @@ import umbra.client.Profile
 import umbra.client.SyncModule
 import umbra.client.manifestFormat
 import umbra.wallet.CostTotals
+import umbra.wallet.countsNightOf
 import umbra.wallet.DraftedDappBalance
 import umbra.wallet.DraftedTransfer
 import umbra.wallet.DraftedUnshieldedTransfer
 import umbra.wallet.DustChain
 import umbra.wallet.DustChainStatus
 import umbra.wallet.DustCoin
+import umbra.wallet.HTTPRequest
+import umbra.wallet.HTTPResponse
+import umbra.wallet.HTTPTransport
+import umbra.wallet.NotSynced
 import umbra.wallet.GroupRecord
 import umbra.wallet.PhaseCost
 import umbra.wallet.Scanner
+import umbra.wallet.SentStatus
 import umbra.wallet.SentTransfer
 import umbra.wallet.SettleScope
 import umbra.wallet.SpendPlace
 import umbra.wallet.Storage
 import umbra.wallet.SyncReport
+import umbra.wallet.NightRowsRead
+import umbra.wallet.UnshieldedClient
 import umbra.wallet.UnshieldedOutput
 import umbra.wallet.UnshieldedRow
+import umbra.wallet.Unsynced
 import umbra.wallet.Wallet
 import umbra.wallet.WalletCoin
 import umbra.wallet.WalletError
 import umbra.wallet.WalletOptions
 import umbra.wallet.currentMilliseconds
 import umbra.wallet.describeError
+import umbra.wallet.draftCarriedDappBalance
 import umbra.wallet.draftTransfer
 import umbra.wallet.draftUnshieldedTransfer
 import umbra.wallet.isoString
 import umbra.wallet.keysFromSecret
 import umbra.wallet.markSent
+import umbra.wallet.nightOutputs
 import umbra.wallet.nightTokenType
+import umbra.wallet.readNightFields
+import umbra.wallet.readUnshieldedRow
 import umbra.wallet.record
 import umbra.wallet.saveHalves
 import umbra.wallet.settleSent
@@ -90,6 +121,14 @@ class TransferFixtureWallet(server: String, options: WalletOptions, storage: Sto
     private val parameters: JSONValue
     private var reports: List<SyncReport> = emptyList()
 
+    /** The store, which refuses writes while told to; the write to refuse (`-UmbraUITestRefuseWrite`), until refused. */
+    private val store: RefusingStore = RefusingStore(storage)
+    private var refuse: String? = LaunchArguments.value("-UmbraUITestRefuseWrite")
+
+    /** The row `-UmbraUITestNightRow` gives, whole, as the fixture's routes give it; null without one. */
+    private val nightRow: UnshieldedRow? =
+        LaunchArguments.value("-UmbraUITestNightRow")?.let { text -> runCatching { readUnshieldedRow(JSON.value(text)) }.getOrNull() }
+
     init {
         val o = options.copy(network = fixture["network"]?.string ?: "local-test")
         val secret = fixture["secret"]?.string
@@ -98,7 +137,7 @@ class TransferFixtureWallet(server: String, options: WalletOptions, storage: Sto
         if (secret == null || seconds == null || parameters == null) throw WalletError("the transfer fixture lacks its secret, time or parameters")
         now = seconds * 1000
         this.parameters = parameters
-        wallet = Wallet.withKeys(server = server, keys = keysFromSecret(secret), options = o, storage = storage)
+        wallet = Wallet.withKeys(server = server, keys = keysFromSecret(secret), options = o, storage = store)
         if (!wallet.synced) seed()
         seedUnshielded()
     }
@@ -206,8 +245,10 @@ class TransferFixtureWallet(server: String, options: WalletOptions, storage: Sto
         if (half.state.height != null) return
         val m = fixture["sync"]?.get("shielded")?.get("manifest") ?: throw WalletError("the transfer fixture lacks its shielded manifest")
         val height = long(m["height"])
+        // NIGHT a dApp's allowance counts, as a topic's frame brought it: no block time, no flag.
+        val allowed = nightRow?.let { listOf(UnshieldedOutput(row = it.copy(blockTime = null, registeredForDustGeneration = null))) } ?: emptyList()
         half.state = half.state.copy(
-            outputs = listOf("5000000", "2000000", "1500000", "500000").mapIndexed { i, value ->
+            outputs = allowed + listOf("5000000", "2000000", "1500000", "500000").mapIndexed { i, value ->
                 UnshieldedOutput(
                     row = UnshieldedRow(
                         intentHash = Bytes.sha256Hex("transfer fixture unshielded output $i".toByteArray(Charsets.UTF_8)), outputNo = 0,
@@ -347,29 +388,191 @@ class TransferFixtureWallet(server: String, options: WalletOptions, storage: Sto
 
     override fun transferNow(): Long = now
 
-    override fun draft(request: TransferRequest, now: ULong): DraftedTransfer = draftTransfer(
-        keys = wallet.keys,
-        inputs = transferInputs(
-            keys = wallet.keys, shielded = wallet.shielded, dust = wallet.dust, network = wallet.network, parameters = parameters, request = request,
-            now = now,
-        ),
-    )
+    /** Whether what a draft uses waits for a sync of its paths (`-UmbraUITestPathsWait`), until `syncFor`. */
+    private var pathsWait = LaunchArguments.contains("-UmbraUITestPathsWait")
 
-    override fun draftUnshielded(request: TransferRequest, now: ULong): DraftedUnshieldedTransfer = draftUnshieldedTransfer(
-        keys = wallet.keys,
-        inputs = unshieldedTransferInputs(
-            keys = wallet.keys, unshielded = wallet.unshielded, dust = wallet.dust, network = wallet.network, parameters = parameters,
-            request = request, now = now,
-        ),
-    )
+    /** Whether the sync for the paths fails each time (`-UmbraUITestPathsSyncFails`). */
+    private val pathsSyncFails = LaunchArguments.contains("-UmbraUITestPathsSyncFails")
 
-    override fun markSent(hash: String?, positions: List<Long>, outputs: List<String>, chain: Long?) =
-        wallet.markSent(hash, positions = positions, outputs = outputs, chain = chain)
+    /** Whether the paths are read by the time the failed syncs' refusal comes (`-UmbraUITestPathsHeldMessage`). */
+    private val pathsHeldMessage = LaunchArguments.contains("-UmbraUITestPathsHeldMessage")
 
-    override fun record(transfer: SentTransfer) = wallet.record(transfer)
+    /** The sync for the paths that passes, counted over the launch (`-UmbraUITestPathsSyncs <n>`). */
+    private val pathsSyncToPass = LaunchArguments.value("-UmbraUITestPathsSyncs")?.toIntOrNull() ?: 1
+    private var pathsSyncsRun = 0
 
-    override fun draftDappBalance(transaction: ByteArray, now: ULong): DraftedDappBalance =
-        umbra.wallet.draftDappBalance(
-            keys = wallet.keys, dust = wallet.dust, network = wallet.network, parameters = parameters, transaction = transaction, now = now,
+    /** The checks to come before the paths wait again once (`-UmbraUITestPathsWaitAgain`); null when they will not. */
+    private var pathsAgainIn: Int? = null
+    private var pathsWaitAgain = LaunchArguments.contains("-UmbraUITestPathsWaitAgain")
+
+    /** Nothing is read: the fixture's coins and Dust count as synced, but while their paths wait (`pathsWait`). */
+    override fun notSynced(request: TransferRequest?): List<Unsynced> {
+        pathsAgainIn?.let { left ->
+            pathsAgainIn = if (left <= 1) null else left - 1
+            if (left <= 1) pathsWait = true
+        }
+        if (!pathsWait) return emptyList()
+        val dust = Unsynced(module = SyncModule.dust, why = "Dust chain 0: its Night record has no generation path at the sync's height")
+        val coin = request?.let { r -> wallet.shielded.state.coins.firstOrNull { it.type == Bytes.hex(r.tokenType) } } ?: return listOf(dust)
+        return listOf(Unsynced(module = SyncModule.shielded, why = "the coin at position ${coin.position}: its group was not read yet"), dust)
+    }
+
+    /**
+     * The syncs for the paths while they wait, as `Wallet.syncFor` runs them (`after` already run, `Wallet.pathSyncs` at
+     * most); they read no server. The `pathsSyncToPass`-th passes; failing (`pathsSyncFails`), each fails and the paths
+     * still wait, but with `pathsHeldMessage`, read by the time `NotSynced` is thrown.
+     */
+    override suspend fun syncFor(request: TransferRequest?, after: Int): Int {
+        var syncs = after
+        var failed: String? = null
+        while (pathsWait && syncs < Wallet.pathSyncs) {
+            syncs += 1
+            pathsSyncsRun += 1
+            if (pathsSyncFails) {
+                failed = "the fixture's sync for the paths fails"
+            } else if (pathsSyncsRun >= pathsSyncToPass) {
+                pathsWait = false
+                failed = null
+            }
+        }
+        if (pathsWait) {
+            val missing = notSynced(request)
+            if (pathsHeldMessage) pathsWait = false
+            throw NotSynced(missing = missing, syncs = syncs, failed = failed)
+        }
+        if (pathsWaitAgain && syncs > after) {
+            pathsWaitAgain = false
+            pathsAgainIn = 2
+        }
+        return syncs
+    }
+
+    /** A draft's refusal while the paths wait, as a live wallet's draft refuses a coin whose group was not read. */
+    private fun pathsRead() {
+        if (pathsWait) throw WalletError("the wallet has not read the paths this draft uses: sync again")
+    }
+
+    override fun draft(request: TransferRequest, now: ULong): DraftedTransfer {
+        pathsRead()
+        return draftTransfer(
+            keys = wallet.keys,
+            inputs = transferInputs(
+                keys = wallet.keys, shielded = wallet.shielded, dust = wallet.dust, network = wallet.network, parameters = parameters, request = request,
+                now = now,
+            ),
         )
+    }
+
+    override fun draftUnshielded(request: TransferRequest, now: ULong): DraftedUnshieldedTransfer {
+        pathsRead()
+        return draftUnshieldedTransfer(
+            keys = wallet.keys,
+            inputs = unshieldedTransferInputs(
+                keys = wallet.keys, unshielded = wallet.unshielded, dust = wallet.dust, network = wallet.network, parameters = parameters,
+                request = request, now = now,
+            ),
+        )
+    }
+
+    override fun markSent(hash: String?, positions: List<Long>, outputs: List<String>, chains: List<Long>) =
+        refusing("marks", hash != null) { wallet.markSent(hash, positions = positions, outputs = outputs, chains = chains) }
+
+    override fun record(transfer: SentTransfer) {
+        val first = wallet.transfers.none { it.hash == transfer.hash }
+        val which = if (first) "record" else if (transfer.status == SentStatus.submitted) "status" else ""
+        refusing(which, true) { wallet.record(transfer) }
+    }
+
+    /** Runs `body` with the store refusing every write, when `which` is the write to refuse and it was not refused yet. */
+    private fun refusing(which: String, `when`: Boolean, body: () -> Unit) {
+        if (!`when` || refuse != which) return body()
+        refuse = null
+        store.refusing = true
+        try {
+            body()
+        } finally {
+            store.refusing = false
+        }
+    }
+
+    override fun draftDappBalance(transaction: ByteArray, now: ULong): DraftedDappBalance {
+        pathsRead()
+        return umbra.wallet.draftDappBalance(
+            keys = wallet.keys, dust = wallet.dust, network = wallet.network, parameters = parameters, transaction = transaction,
+            night = wallet.nightOutputs(now), now = now,
+        )
+    }
+
+    /**
+     * As `Wallet.draftDappBalanceBeforeSync`: while the paths wait, only a fee the Dust the transaction carries pays whole
+     * is drafted, with no chain offered.
+     */
+    override fun draftDappBalanceBeforeSync(transaction: ByteArray, now: ULong): DraftedDappBalance? {
+        if (notSynced(null).isEmpty()) return draftDappBalance(transaction, now = now)
+        return draftCarriedDappBalance(
+            keys = wallet.keys, network = wallet.network, parameters = parameters, transaction = transaction, night = wallet.nightOutputs(now), now = now,
+        )
+    }
+
+    /**
+     * What the NIGHT rows the draft counts lack, read as the live wallet reads it (`readNightFields`, probed with the
+     * fixture's parameters), from the fixture's routes, which give `nightRow` whole at the rows' height, or answer `500`
+     * with `-UmbraUITestNightRowsFail`. No catch-up: nothing comes to the fixture between its syncs.
+     */
+    override suspend fun readNightRows(
+        transaction: ByteArray,
+        now: ULong,
+        since: List<UnshieldedRow>?,
+        catchUp: Boolean,
+        hold: suspend (read: suspend () -> Unit) -> Boolean,
+    ): NightRowsRead {
+        val half = wallet.unshielded ?: return NightRowsRead(changed = false, refusal = null, rows = emptyList())
+        if (since != null) return NightRowsRead(changed = false, refusal = null, rows = since)
+        val routes = NightRoutes(row = nightRow, height = half.state.height ?: 0, failing = LaunchArguments.contains("-UmbraUITestNightRowsFail"))
+        var read = NightRowsRead(changed = false, refusal = null, rows = half.nightRows())
+        hold {
+            read = readNightFields(UnshieldedClient(base = "http://transfer-fixture", transport = routes), half) { probed ->
+                countsNightOf(
+                    keys = wallet.keys, network = wallet.network, parameters = parameters, transaction = transaction, unshielded = half, probed = probed,
+                    now = now,
+                )
+            }
+        }
+        return read
+    }
+}
+
+/** The fixture's `mod-unshielded` for the NIGHT rows' read: `outputs` and `changes` give `row` alone, at `height`. */
+private class NightRoutes(private val row: UnshieldedRow?, private val height: Long, private val failing: Boolean) : HTTPTransport {
+    override suspend fun send(request: HTTPRequest): HTTPResponse {
+        fun json(status: Int, body: String) = HTTPResponse(status = status, headers = mapOf("content-type" to "application/json"), body = body.toByteArray(Charsets.UTF_8))
+        if (failing) return json(500, """{"error":{"code":"internal","message":"the transfer fixture's routes fail"}}""")
+        val since = Regex("[?&]since=(\\d+)").find(request.url.rawQuery ?: "")?.groupValues?.get(1)?.toLong() ?: -1
+        val rows = listOfNotNull(row?.takeIf { it.height > since }).joinToString(",") { r ->
+            """{"intentHash":"0x${r.intentHash}","outputNo":${r.outputNo},"tokenType":"0x${r.tokenType}","value":"${r.value}",""" +
+                """"height":"${r.height}","txIndex":${r.txIndex},"blockTime":${r.blockTime?.let { "\"$it\"" } ?: "null"},""" +
+                """"spentHeight":null,"spentTxIndex":null,"registeredForDustGeneration":${r.registeredForDustGeneration}}"""
+        }
+        return json(200, """{"height":"$height","hash":"0x${"00".repeat(32)}","outputs":[$rows],"nextCursor":null}""")
+    }
+}
+
+/** A store that refuses writes and deletions while `refusing` is set, as a full disk's would. */
+private class RefusingStore(private val base: Storage) : Storage {
+    @Volatile
+    var refusing = false
+
+    override fun read(key: String): ByteArray? = base.read(key)
+
+    override fun write(key: String, value: ByteArray) {
+        if (refusing) throw WalletError("the store refused the write, as the UI test asked")
+        base.write(key, value)
+    }
+
+    override fun delete(key: String) {
+        if (refusing) throw WalletError("the store refused the deletion, as the UI test asked")
+        base.delete(key)
+    }
+
+    override fun keys(prefix: String): List<String> = base.keys(prefix)
 }

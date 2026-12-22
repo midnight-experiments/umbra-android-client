@@ -5,8 +5,9 @@
 // (`scripts/stand-in-material.mjs`, `MATERIAL_STAND_IN`). No real node is reached: the stand-in keeps what it was sent
 // in `OUT/node-kept/` and its log in `OUT/node.jsonl`, which the tests read.
 //
-// - `testSendAccepted`: the material missing, its download, the review's estimate; build, root, prove, verdict and
-//   submit, each running and done; accepted and finalized; the coins pending on the Wallet screen; Transfers sent in
+// - `testSendAccepted`: the material missing, its download, the review's estimate; the coins' paths waiting
+//   (`-UmbraUITestPathsWait`), synced at step Paths before the draft (Decision 8 of spec 00105); build, root, prove,
+//   verdict and submit, each running and done; accepted and finalized; the coins pending on the Wallet screen; Transfers sent in
 //   Details; a sync where the height arrives (the coins spent, the change); the record after a relaunch, gone after Full
 //   Sync and after Logout.
 // - `testSendRefused`: refused at the submission after the node took it (no coin stays marked; the record says
@@ -22,6 +23,18 @@
 // - `testOpeningSendSyncs`: a live wallet (the public phrase) through the stand-in server (`STAND_IN`, in front of this
 //   Mac's Preprod server): opening Send starts a sync, seen on the sheet, whose requests are a sync's at one height (the
 //   manifest of that height); a sync that fails is said on the sheet. Needs only the stand-in server, not the node's.
+// - Spec 00105: `testSendBlockLookupFails` (D4: the node fails the lookup of the block that holds the transaction, in
+//   words that read like a refusal: not known, the coins kept marked); `testSendCancelWhileWaitingForTheWallet` (D5:
+//   Cancel while the submission waits for the wallet's turn, held by `-UmbraUITestWalletTurnPause`: nothing submitted);
+//   `testSendWritesRefused` (D6: each of a transfer's writes refused in turn, `-UmbraUITestRefuseWrite`);
+//   `testSendPathsCannotBeSynced` (Decision 8: the coins' paths waiting and every sync for them failing,
+//   `-UmbraUITestPathsSyncFails`: refused at step Paths after 3 syncs, naming what was not synced; nothing built or
+//   submitted, no coin marked, no record); `testSendPathsSyncedByAHeldMessage` (those syncs failing, but a message held
+//   during them making the paths read, `-UmbraUITestPathsHeldMessage`: the check after it passes, the transfer goes on);
+//   `testSendPathsBoundCountsStepPathsSyncs` (step Paths' 3 syncs count against step Build's bound: the paths waiting
+//   again before Build, `-UmbraUITestPathsWaitAgain`, refuse the draft with no sync). The app ended
+//   while the node holds the transaction is `KillDuringSubmissionUITests`; the review's every decimal (E3) is
+//   `UmbraWalletAppUITests.testReviewShowsEveryDecimal`, on the fixture wallet.
 //
 // Each test is skipped unless what it needs is set: `scripts/app-stand-in-tests.sh` starts the three stand-ins and runs
 // them. `-UmbraUITestStepPause 1.5` holds each step a moment, so its running state can be read (and photographed, with
@@ -169,7 +182,7 @@ fun WalletUITest.sendNow(shots: List<String> = emptyList(), prefix: String = "",
     // The outcome shows at the top of the sheet, under the amount; the sheet scrolls back to it.
     val outcome = el("transfer-outcome")
     assertTrue("the outcome", outcome.waitForExistence(timeout))
-    val steps = listOf("sync", "build", "root", "chain", "prove", "check", "verdict", "submit").map { el("transfer-step-$it") }.filter { it.exists }
+    val steps = listOf("sync", "paths", "build", "root", "chain", "prove", "check", "verdict", "submit").map { el("transfer-step-$it") }.filter { it.exists }
         .map { it.label }
     record("send.txt", "${prefix}outcome\t${outcome.label}")
     for (s in steps) record("send.txt", "${prefix}step\t$s")
@@ -249,7 +262,7 @@ class SendUITests : WalletUITest() {
     fun testSendAccepted() {
         assumeTrue(sendingSkip, sendingStandIns)
         val submitted = submissions()
-        launchTransferFixture()
+        launchTransferFixture(extra = listOf("-UmbraUITestPathsWait"))
         configureSending("/accept")
         reviewTransfer(amount = "1500000")
         assertTrue(el("review-coins").label, el("review-coins").label.contains("2 coins of 1,700,000"))
@@ -273,9 +286,10 @@ class SendUITests : WalletUITest() {
         assertTrue(hash, Regex("^[0-9a-f]{64}$").matches(hash))
         record("send.txt", "accepted\thash $hash")
         shot("accepted")
-        for (key in listOf("build", "root", "prove", "verdict", "submit")) {
+        for (key in listOf("paths", "build", "root", "prove", "verdict", "submit")) {
             assertTrue(stepLine(key), stepLine(key).contains(": done"))
         }
+        assertTrue(stepLine("paths"), stepLine("paths").contains("1 sync for the paths of the coins and Dust the transfer uses"))
         assertTrue(stepLine("prove"), stepLine("prove").contains("5 proofs"))
         assertEquals(1, submissions() - submitted)
         el("send-close").tap()
@@ -374,6 +388,83 @@ class SendUITests : WalletUITest() {
         rows = transfersSent()
         assertEquals("no record for a transfer never submitted", 1, rows.size)
         println("SEND refused at the submission: $outcome Refused by the verdict: $verdict; 1 submission, 1 record (refused)")
+    }
+
+    /**
+     * Decision 8 of spec 00105: the coins and the Dust chain the transfer uses wait for their paths, and every sync for
+     * them fails. Step Paths fails after the bound's 3 syncs, the refusal naming what was not synced and why; nothing is
+     * built, proved or submitted, no coin is marked and no record kept.
+     */
+    @Test
+    fun testSendPathsCannotBeSynced() {
+        assumeTrue(sendingSkip, sendingStandIns)
+        val submitted = submissions()
+        launchTransferFixture(extra = listOf("-UmbraUITestPathsWait", "-UmbraUITestPathsSyncFails"))
+        configureSending("/accept")
+        reviewTransfer(amount = "1500000")
+        materialFromTheReview()
+        val outcome = sendNow(prefix = "paths-fail-")
+        assertTrue(outcome, outcome.startsWith("The coins this transfer uses could not be synced: "))
+        assertTrue(outcome, Regex("the coin at position \\d+: its group was not read yet; ").containsMatchIn(outcome))
+        assertTrue(outcome, outcome.contains("Dust chain 0: its Night record has no generation path at the sync's height"))
+        assertTrue(outcome, outcome.contains("(after 3 syncs for the paths; the last failed: the fixture's sync for the paths fails)"))
+        assertTrue(outcome, outcome.endsWith("Nothing was submitted."))
+        assertTrue(stepLine("paths"), stepLine("paths").contains(": failed"))
+        assertEquals("absent", stepLine("build"))
+        shot("paths-cannot-be-synced")
+        assertEquals("nothing submitted", 0, submissions() - submitted)
+        el("send-close").tap()
+        assertTrue(coinLine(3), coinLine(3).contains("unspent"))
+        assertTrue(coinLine(6), coinLine(6).contains("unspent"))
+        assertEquals("no record for a transfer never built", emptyList<String>(), transfersSent())
+        record("send.txt", "paths cannot be synced\t$outcome")
+        println("SEND paths cannot be synced: $outcome; nothing submitted, no record")
+    }
+
+    /**
+     * The syncs for the paths all fail, but a message held during them makes what the transfer uses synced once applied
+     * (`-UmbraUITestPathsHeldMessage`): the check after it finds nothing missing, and the transfer goes on. Android's
+     * own (spec 00105, Decision 8: the last check is made with the held messages applied).
+     */
+    @Test
+    fun testSendPathsSyncedByAHeldMessage() {
+        assumeTrue(sendingSkip, sendingStandIns)
+        val submitted = submissions()
+        launchTransferFixture(extra = listOf("-UmbraUITestPathsWait", "-UmbraUITestPathsSyncFails", "-UmbraUITestPathsHeldMessage"))
+        configureSending("/accept")
+        reviewTransfer(amount = "1500000")
+        materialFromTheReview()
+        val outcome = sendNow(prefix = "paths-held-")
+        assertTrue(outcome, outcome.startsWith("Accepted: finalized in block 1,001."))
+        assertTrue(stepLine("paths"), stepLine("paths").contains("3 syncs for the paths of the coins and Dust the transfer uses"))
+        assertTrue(stepLine("build"), stepLine("build").contains(": done"))
+        assertEquals(1, submissions() - submitted)
+        println("SEND paths synced by a held message: ${stepLine("paths")}; $outcome")
+    }
+
+    /**
+     * Step Paths passes on its third sync; a message applied before step Build makes the paths wait again
+     * (`-UmbraUITestPathsWaitAgain`): Build's draft has no sync left of the bound (3 for the draft, step Paths' counted),
+     * and refuses. Android's own (spec 00105, Decision 8: up to 3 syncs a draft).
+     */
+    @Test
+    fun testSendPathsBoundCountsStepPathsSyncs() {
+        assumeTrue(sendingSkip, sendingStandIns)
+        val submitted = submissions()
+        launchTransferFixture(extra = listOf("-UmbraUITestPathsWait", "-UmbraUITestPathsSyncs", "3", "-UmbraUITestPathsWaitAgain"))
+        configureSending("/accept")
+        reviewTransfer(amount = "1500000")
+        materialFromTheReview()
+        val outcome = sendNow(prefix = "paths-bound-")
+        val paths = stepLine("paths")
+        assertTrue(paths, paths.contains("3 syncs for the paths of the coins and Dust the transfer uses"))
+        assertTrue(outcome, outcome.startsWith("The transfer could not be built: "))
+        assertTrue(outcome, outcome.contains("Dust chain 0: its Night record has no generation path at the sync's height (after 3 syncs for the paths)"))
+        assertTrue(outcome, outcome.endsWith("Nothing was submitted."))
+        assertEquals("nothing submitted", 0, submissions() - submitted)
+        el("send-close").tap()
+        assertEquals("no record for a transfer never built", emptyList<String>(), transfersSent())
+        println("SEND paths bound across the steps: $paths; $outcome")
     }
 
     @Test
@@ -610,5 +701,141 @@ class SendUITests : WalletUITest() {
         assertEquals("a verdict for each build", 2, validations() - validated)
         assertEquals(1, submissions() - submitted)
         println("SEND expired root: ${note.label} Then: ${outcome.substringBefore(" Its coins")} 2 validations, 1 submission")
+    }
+
+    // Spec 00105.
+
+    /**
+     * D4: the node fails the lookup of the block that holds the transaction, in words that read like a refusal: the
+     * outcome is not known, the record says so (no answer), the coins stay marked.
+     */
+    @Test
+    fun testSendBlockLookupFails() {
+        assumeTrue(sendingSkip, sendingStandIns)
+        val submitted = submissions()
+        launchTransferFixture()
+        configureSending("/header-error")
+        reviewTransfer(amount = "1500000")
+        materialFromTheReview()
+        val outcome = sendNow(prefix = "header-error-")
+        assertTrue(
+            outcome,
+            outcome.startsWith("The node took the transaction; whether the chain holds it is not known: the node did not give the block "),
+        )
+        assertTrue(outcome, outcome.contains("chain_getHeader: the node reports the transaction as invalid"))
+        shot("block-lookup-fails")
+        assertEquals(1, submissions() - submitted)
+        el("send-close").tap()
+        assertTrue(coinLine(3), coinLine(3).contains("sent, not seen yet"))
+        assertTrue(coinLine(6), coinLine(6).contains("sent, not seen yet"))
+        val rows = transfersSent()
+        assertEquals(rows.toString(), 1, rows.size)
+        assertTrue(rows.firstOrNull() ?: "", rows[0].contains("; no answer; "))
+        record("send.txt", "block lookup fails\t${rows[0]}")
+    }
+
+    /**
+     * D5: Cancel while the submission waits for the wallet's turn (the wallet's line held 10 s, as a sync holding the
+     * wallet would): nothing submitted, the outcome cancelled, no coin marked, no record.
+     */
+    @Test
+    fun testSendCancelWhileWaitingForTheWallet() {
+        assumeTrue(sendingSkip, sendingStandIns)
+        val submitted = submissions()
+        launchTransferFixture(extra = listOf("-UmbraUITestWalletTurnPause", "10"))
+        configureSending("/accept")
+        reviewTransfer(amount = "1500000")
+        materialFromTheReview()
+        val sendButton = el("send-now")
+        centre(sendButton)
+        sendButton.tap()
+        val verdict = el("transfer-step-verdict")
+        assertTrue("the verdict, then the wait for the wallet", poll(300.0) { verdict.exists && verdict.label.contains(": done") })
+        val cancel = el("transfer-cancel")
+        assertTrue("Cancel while the wallet's turn is waited for", cancel.waitForExistence(5.0))
+        centre(cancel)
+        cancel.tap()
+        val outcome = el("transfer-outcome")
+        assertTrue(outcome.waitForExistence(60.0))
+        assertTrue(outcome.label, outcome.label.startsWith("Cancelled"))
+        shot("cancel-at-the-wallets-turn")
+        assertEquals("nothing submitted", 0, submissions() - submitted)
+        record("send.txt", "cancelled at the wallet's turn\t${outcome.label}")
+        el("send-close").tap()
+        assertTrue(coinLine(3), coinLine(3).contains("unspent"))
+        assertEquals("no record", 0, transfersSent().size)
+    }
+
+    /**
+     * D6: each of a transfer's writes refused in turn, one launch each (`-UmbraUITestRefuseWrite`): the record before the
+     * submission (nothing submitted, no record); the marks at the node's first status (accepted, the failure said, the
+     * coins kept from another transfer while the app runs); the record's "submitted" (accepted, the failure said, the
+     * marks kept over a relaunch).
+     */
+    @Test
+    fun testSendWritesRefused() {
+        assumeTrue(sendingSkip, sendingStandIns)
+        val submitted = submissions()
+        launchTransferFixture(extra = listOf("-UmbraUITestRefuseWrite", "record"))
+        configureSending("/accept")
+        reviewTransfer(amount = "1500000")
+        materialFromTheReview()
+        var outcome = sendNow(prefix = "refuse-record-")
+        assertTrue(outcome, outcome.startsWith("The transfer's record could not be kept: the store refused the write"))
+        assertTrue(outcome, outcome.endsWith("Nothing was submitted, and no coin is marked spent."))
+        assertTrue(stepLine("submit"), stepLine("submit").contains(": failed"))
+        shot("record-refused")
+        assertEquals("nothing submitted", 0, submissions() - submitted)
+        el("send-close").tap()
+        assertTrue(coinLine(3), coinLine(3).contains("unspent"))
+        assertEquals("no record", 0, transfersSent().size)
+        record("send.txt", "record refused\t$outcome")
+
+        // The marks' write refused: they hold in memory while the app runs.
+        launchTransferFixture(reset = false, extra = listOf("-UmbraUITestRefuseWrite", "marks"))
+        reviewTransfer(amount = "1500000")
+        outcome = sendNow(prefix = "refuse-marks-")
+        assertTrue(outcome, outcome.startsWith("Accepted: finalized in block 1,001."))
+        assertTrue(outcome, outcome.contains("The marks on what it spends could not all be saved (the store refused the write"))
+        shot("marks-refused")
+        assertEquals(1, submissions() - submitted)
+        el("send-close").tap()
+        assertTrue(coinLine(3), coinLine(3).contains("sent, not seen yet"))
+        assertTrue(coinLine(6), coinLine(6).contains("sent, not seen yet"))
+        // Not offered again while the app runs: the same amount is more than the form can send now.
+        openSend()
+        type("send-address", fixtureRecipient)
+        type("send-amount", "1500000")
+        el("send-review").tap()
+        val problem = el("send-problem")
+        assertTrue("the coins not offered", problem.waitForExistence(5.0))
+        assertTrue(problem.label, problem.label.startsWith("The wallet can send "))
+        record("send.txt", "marks refused, sending again\t${problem.label}")
+        el("send-close").tap()
+        var rows = transfersSent()
+        assertEquals(rows.toString(), 1, rows.size)
+        assertTrue(rows.firstOrNull() ?: "", rows[0].contains("; finalized; "))
+        record("send.txt", "marks refused\t$outcome")
+
+        // The record's "submitted" refused: the marks were written, and hold over a relaunch. (The last launch's marks
+        // were never written: its coins are free again, and coin 1 pays this one.)
+        launchTransferFixture(reset = false, extra = listOf("-UmbraUITestRefuseWrite", "status"))
+        reviewTransfer(amount = "300000")
+        outcome = sendNow(prefix = "refuse-status-")
+        assertTrue(outcome, outcome.startsWith("Accepted: finalized in block 1,001."))
+        assertTrue(outcome, outcome.contains("Its record could not be updated to submitted (the store refused the write"))
+        shot("status-refused")
+        assertEquals(2, submissions() - submitted)
+        el("send-close").tap()
+        assertTrue(coinLine(1), coinLine(1).contains("sent, not seen yet"))
+        record("send.txt", "status refused\t$outcome")
+        launchTransferFixture(reset = false)
+        // Marked still, or spent by the launch's sync where the height that holds it arrives (which spends marked coins
+        // only): not offered.
+        val line = coinLine(1)
+        assertTrue(line, line.contains("sent, not seen yet") || line.endsWith(", spent"))
+        rows = transfersSent()
+        assertEquals(rows.toString(), 2, rows.size)
+        assertTrue(rows.joinToString(" | "), rows.all { it.contains("; finalized; ") })
     }
 }

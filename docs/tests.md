@@ -18,7 +18,8 @@ The dApp connection is tested in two places. `DappSessionTests`, under Robolectr
 WebView would, through made-up reply proxies: a frame, another origin, an earlier document's proxy, a call and an ask
 whose document ended, a session ended; `DappProofServerTests` does the same on the transfer fixture with Config's
 Prover at a stand-in proof server, which proves the example dApp counter's fee and circuit and answers its check, with
-no material on the device. `DappUITests`, instrumented tests on the emulator, open Android's copy of the
+no material on the device; `DappCarriedFeeTests` does it with deploys whose own Dust pays part or all of their fee: the
+approval's words, a fee balanced with nothing proved, and one drafted while the Dust's paths wait. `DappUITests`, instrumented tests on the emulator, open Android's copy of the
 stand-in dApp page (`stand-in-dapp.mjs`) and the example dApp, served apart, in the modal, the page's lines read and
 its buttons clicked through the WebView's JavaScript; `scripts/dapp-tests.sh` builds the app from clean, starts the
 stand-in page, node and material on `127.0.0.1`, reverses their ports to the emulator (`adb reverse`), runs the tests and

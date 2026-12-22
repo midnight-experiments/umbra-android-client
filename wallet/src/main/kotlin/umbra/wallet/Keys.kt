@@ -33,7 +33,10 @@ data class WalletAddressesView(
  */
 fun keysFromSecret(secret: String): WalletKeys = WalletKeys.fromSecret(secret = secret)
 
-/** Whether `secret` is a 32-byte Zswap seed in hex (`0x` allowed): a shielded-only wallet. */
+/**
+ * Whether `secret` is a 32-byte Zswap seed in hex (`0x` allowed): a shielded-only wallet. ASCII digits only, as the
+ * Rust library takes (spec 00105, C5).
+ */
 fun isZswapSeedHex(secret: String): Boolean {
     var text = trimmingWhitespacesAndNewlines(secret)
     if (text.startsWith("0x")) text = text.substring(2)
@@ -62,11 +65,11 @@ fun WalletKeys.addressesView(network: String): WalletAddressesView {
 }
 
 /**
- * Swift's `Character.isHexDigit`: 0 to 9, a to f, A to F, and their fullwidth forms. (A character of the text is one
- * UTF-16 unit here: a cluster of several is never a digit, there as here.)
+ * An ASCII hexadecimal digit: 0 to 9, a to f, A to F. Not their fullwidth forms, which Swift's `Character.isHexDigit`
+ * takes and the Rust library refuses (spec 00105, C5).
  */
 private fun isHexDigit(c: Char): Boolean =
-    c in '0'..'9' || c in 'a'..'f' || c in 'A'..'F' || c in '０'..'９' || c in 'Ａ'..'Ｆ' || c in 'ａ'..'ｆ'
+    c in '0'..'9' || c in 'a'..'f' || c in 'A'..'F'
 
 /** Swift's `trimmingCharacters(in: .whitespacesAndNewlines)`: Unicode's separators, U+0009 to U+000D and U+0085. */
 internal fun trimmingWhitespacesAndNewlines(text: String): String {

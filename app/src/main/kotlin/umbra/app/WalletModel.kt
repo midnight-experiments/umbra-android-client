@@ -23,7 +23,9 @@
 //
 // Sending (plan 00068, phase 5; unshielded transfers, spec 00099 Part 3): a transfer's steps that touch the wallet (its
 // draft, the marks on the coins or unshielded outputs it spends, its record) run in the same line of requests
-// (`inLine`); the rest (the proofs, the check, the node) is the Send sheet's (`TransferModel`).
+// (`inLine`), and so do the syncs for the paths of what a draft uses (`syncFor`, `draftSynced`, Decision 8 of spec
+// 00105), of which the follower is told as of a sync; the rest (the proofs, the check, the node) is the Send sheet's
+// (`TransferModel`).
 //
 // Following new heights: `follow` starts the wallet's `Follow` and its socket's loop on the model's thread, so the frames
 // and the requests take the wallet in turn. A sync runs on its user's request. The follower's own work, an incremental
@@ -65,8 +67,11 @@ import umbra.wallet.DraftedUnshieldedTransfer
 import umbra.wallet.SentTransfer
 import umbra.wallet.CoreScanner
 import umbra.wallet.Follow
+import umbra.wallet.NightRowsRead
+import umbra.wallet.UnshieldedRow
 import umbra.wallet.FollowingStatus
 import umbra.wallet.MemoryStorage
+import umbra.wallet.NotSynced
 import umbra.wallet.PhaseCost
 import umbra.wallet.ScanMeasurement
 import umbra.wallet.Scanner
@@ -74,12 +79,14 @@ import umbra.wallet.SocketView
 import umbra.wallet.Storage
 import umbra.wallet.SyncReport
 import umbra.wallet.UnshieldedView
+import umbra.wallet.Unsynced
 import umbra.wallet.Wallet
 import umbra.wallet.WalletOptions
 import umbra.wallet.WalletView
 import umbra.wallet.currentMilliseconds
 import umbra.wallet.draft
 import umbra.wallet.draftDappBalance
+import umbra.wallet.draftDappBalanceBeforeSync
 import umbra.wallet.draftUnshielded
 import umbra.wallet.markSent
 import umbra.wallet.record
@@ -194,6 +201,18 @@ interface OpenWallet {
     /** The time a transfer is dated at, milliseconds since 1970: now (the transfer fixture's own time in the UI tests). */
     fun transferNow(): Long
 
+    /**
+     * What a draft would use that is not synced (Decision 8 of spec 00105): the coins of a shielded transfer of
+     * `request`, and the Dust; null `request` for the Dust alone (a NIGHT transfer, a dApp's fee).
+     */
+    fun notSynced(request: TransferRequest?): List<Unsynced>
+
+    /**
+     * The syncs for the paths of what `notSynced` lists, at most `Wallet.pathSyncs` with the `after` already run for the
+     * same draft: how many ran in all; throws `NotSynced` when something is still not synced after them.
+     */
+    suspend fun syncFor(request: TransferRequest?, after: Int): Int
+
     /** The unproved transaction of a transfer of `request` from the last sync, at `now` (seconds since 1970). */
     fun draft(request: TransferRequest, now: ULong): DraftedTransfer
 
@@ -204,10 +223,10 @@ interface OpenWallet {
     fun draftUnshielded(request: TransferRequest, now: ULong): DraftedUnshieldedTransfer
 
     /**
-     * Marks the coins (by position), the unshielded outputs (by "intent hash/output number") and the Dust chain a
-     * transfer spends with its hash, or takes the marks off (`hash` null).
+     * Marks the coins (by position), the unshielded outputs (by "intent hash/output number") and the Dust chains (by
+     * generation index) a transfer spends with its hash, or takes the marks off (`hash` null).
      */
-    fun markSent(hash: String?, positions: List<Long>, outputs: List<String>, chain: Long?)
+    fun markSent(hash: String?, positions: List<Long>, outputs: List<String>, chains: List<Long>)
 
     /** Keeps a transfer's record (a new one, or one with the same hash replaced). */
     fun record(transfer: SentTransfer)
@@ -219,6 +238,23 @@ interface OpenWallet {
      * throws a `ConnectorError`.
      */
     fun draftDappBalance(transaction: ByteArray, now: ULong): DraftedDappBalance
+
+    /**
+     * The same before any sync for the paths (spec 00105, Decisions 6 and 8; `Wallet.draftDappBalanceBeforeSync`): null
+     * when the fee takes a Dust chain while something is not synced; a fee the Dust the transaction carries pays whole
+     * takes none, and is drafted then.
+     */
+    fun draftDappBalanceBeforeSync(transaction: ByteArray, now: ULong): DraftedDappBalance?
+
+    /**
+     * The NIGHT rows the draft of a dApp's `transaction` counts toward a fee allowance, read where they lack their block
+     * time or flag, after a catch-up of the routes when given `since`, the rows a first read left (spec 00105, Decisions
+     * 10 and 11; `Wallet.readNightRows`): whether they changed, the refusal, `InternalError`, of a read that failed, and
+     * the rows after it; without `catchUp` the rows are only compared with `since`. `hold` runs each read with the
+     * follower's frames held, applies them once it ends, and says whether the read covers what the socket brought
+     * meanwhile.
+     */
+    suspend fun readNightRows(transaction: ByteArray, now: ULong, since: List<UnshieldedRow>?, catchUp: Boolean, hold: suspend (read: suspend () -> Unit) -> Boolean): NightRowsRead
 }
 
 /** The live `Wallet` as an `OpenWallet` (the Swift's `extension Wallet: OpenWallet`). */
@@ -253,16 +289,31 @@ class LiveWallet(val wallet: Wallet) : OpenWallet {
 
     override fun transferNow(): Long = currentMilliseconds()
 
+    override fun notSynced(request: TransferRequest?): List<Unsynced> = wallet.notSynced(request)
+
+    override suspend fun syncFor(request: TransferRequest?, after: Int): Int = wallet.syncFor(request, after = after)
+
     override fun draft(request: TransferRequest, now: ULong): DraftedTransfer = wallet.draft(request, now)
 
     override fun draftUnshielded(request: TransferRequest, now: ULong): DraftedUnshieldedTransfer = wallet.draftUnshielded(request, now)
 
-    override fun markSent(hash: String?, positions: List<Long>, outputs: List<String>, chain: Long?) =
-        wallet.markSent(hash, positions = positions, outputs = outputs, chain = chain)
+    override fun markSent(hash: String?, positions: List<Long>, outputs: List<String>, chains: List<Long>) =
+        wallet.markSent(hash, positions = positions, outputs = outputs, chains = chains)
 
     override fun record(transfer: SentTransfer) = wallet.record(transfer)
 
     override fun draftDappBalance(transaction: ByteArray, now: ULong): DraftedDappBalance = wallet.draftDappBalance(transaction, now)
+
+    override fun draftDappBalanceBeforeSync(transaction: ByteArray, now: ULong): DraftedDappBalance? =
+        wallet.draftDappBalanceBeforeSync(transaction, now)
+
+    override suspend fun readNightRows(
+        transaction: ByteArray,
+        now: ULong,
+        since: List<UnshieldedRow>?,
+        catchUp: Boolean,
+        hold: suspend (read: suspend () -> Unit) -> Boolean,
+    ): NightRowsRead = wallet.readNightRows(transaction = transaction, now = now, since = since, catchUp = catchUp, hold = hold)
 }
 
 /**
@@ -498,17 +549,22 @@ class WalletModel(
         }
     }
 
-    /** An operation that suspends on the wallet, with the follower's frames held while it runs. */
-    private suspend fun held(body: suspend () -> Unit) {
+    /**
+     * An operation that suspends on the wallet, with the follower's frames held while it runs. Returns whether its read of
+     * the unshielded routes covers what the socket brought meanwhile (`Follow.releaseFrames`).
+     */
+    private suspend fun held(body: suspend () -> Unit): Boolean {
         val follow = live?.following
+        var covered = true
         follow?.holdFrames()
         busy = true
         try {
             body()
         } finally {
             busy = false
-            follow?.releaseFrames()
+            follow?.let { covered = it.releaseFrames() }
         }
+        return covered
     }
 
     /**
@@ -541,8 +597,88 @@ class WalletModel(
      * while `body` ran) goes to `dropped` at once, so that what it holds (a draft's secrets) is cleared then, not when it
      * is collected (the Swift's holder is cleared by its `deinit` as soon as it is let go).
      */
+    suspend fun <T> inLine(dropped: (T) -> Unit = {}, body: (OpenWallet) -> T): T = lined(dropped) { wallet, _ -> body(wallet) }
+
+    /**
+     * The syncs a transfer or a dApp's fee runs, after every request made before it, for the paths of what its draft
+     * uses (Decision 8 of spec 00105; `OpenWallet.syncFor`): how many ran in all, `after` (the syncs already run for the
+     * same draft) included, none when everything is synced; throws `NotSynced` when something is still not synced after
+     * them. Cancelled (Logout), it throws as `inLine` does.
+     */
+    suspend fun syncFor(request: TransferRequest?, after: Int = 0): Int = synced(request, after, dropped = {}) { }.first
+
+    /**
+     * The NIGHT rows the draft of a dApp's `transaction` counts, read after every request made before it, with the
+     * follower's frames held while it reads (`OpenWallet.readNightRows`, at the wallet's time); a catch-up compares the
+     * rows again once those frames are applied. Cancelled (Logout), it throws as `inLine` does.
+     */
+    suspend fun readNightRows(transaction: ByteArray, since: List<UnshieldedRow>?, catchUp: Boolean): NightRowsRead = lined(dropped = {}) { wallet, _ ->
+        wallet.readNightRows(transaction, now = (wallet.transferNow() / 1000).toULong(), since = since, catchUp = catchUp, hold = { read -> held(read) })
+    }
+
+    /**
+     * The draft `body` makes of what `request` uses (null: the Dust alone), in one request of the line with the syncs for
+     * its paths that it still needs (`syncFor`), so that nothing the follower applies comes between their last check and
+     * the draft: a message that arrives meanwhile waits for the draft's end. `after`: the syncs already run for the same
+     * draft (a transfer's step Paths), which count against the one bound. Throws as `syncFor` does; a draft nobody takes
+     * goes to `dropped`, as `inLine`'s.
+     */
+    suspend fun <T> draftSynced(request: TransferRequest?, after: Int = 0, dropped: (T) -> Unit = {}, body: (OpenWallet) -> T): T =
+        synced(request, after, dropped) { body(it) }.second
+
+    /**
+     * `draftSynced`, with how many syncs ran in all, `after` included: a dApp's fee drafted again counts them against the
+     * one bound (`draftConnectorDappFee`).
+     */
+    suspend fun <T> draftSyncedCounting(request: TransferRequest?, after: Int, dropped: (T) -> Unit = {}, body: (OpenWallet) -> T): Pair<Int, T> =
+        synced(request, after, dropped) { body(it) }
+
+    /**
+     * `syncFor`, then `body`, in one request of the line. The follower is told of each sync (`syncStarted`, `synced`),
+     * and the messages that waited during it are applied before the check again: one may rewrite a chain's Night record,
+     * which then needs its generation path again (`changeRecord`). The syncs of every round, and the `after` before them,
+     * count against the one bound (`Wallet.pathSyncs`). A refusal stands only if the check made once those messages are
+     * applied still finds something not synced: one may have spent the coin chosen, and the coins chosen again be
+     * synced. `body` runs on the model's thread right after the last check, with no suspension between them.
+     */
+    private suspend fun <T> synced(request: TransferRequest?, after: Int, dropped: (T) -> Unit, body: (OpenWallet) -> T): Pair<Int, T> =
+        lined(dropped = { dropped(it.second) }) { wallet, made ->
+            var syncs = after
+            while (wallet.notSynced(request).isNotEmpty()) {
+                val follow = live?.following
+                follow?.syncStarted()
+                busy = true
+                try {
+                    syncs = wallet.syncFor(request, after = syncs)
+                } catch (e: CancellationException) {
+                    busy = false
+                    throw e
+                } catch (e: NotSynced) {
+                    busy = false
+                    follow?.synced()
+                    stillAsked(made)
+                    val missing = wallet.notSynced(request)
+                    if (missing.isNotEmpty()) throw NotSynced(missing = missing, syncs = e.syncs, failed = e.failed)
+                    syncs = e.syncs
+                    continue
+                } catch (e: Throwable) {
+                    busy = false
+                    follow?.synced()
+                    throw e
+                }
+                busy = false
+                follow?.synced()
+                stillAsked(made)
+            }
+            Pair(syncs, body(wallet))
+        }
+
+    /**
+     * `inLine` of a body that may suspend (the syncs before a draft, `synced`), handed the generation its request was
+     * made in.
+     */
     @OptIn(ExperimentalCoroutinesApi::class)
-    suspend fun <T> inLine(dropped: (T) -> Unit = {}, body: (OpenWallet) -> T): T = withContext(confined) {
+    private suspend fun <T> lined(dropped: (T) -> Unit, body: suspend (wallet: OpenWallet, made: Int) -> T): T = withContext(confined) {
         val previous = tail
         val made = generation
         val number = nextNumber()
@@ -553,7 +689,7 @@ class WalletModel(
                 withContext(NonCancellable) { previous?.join() }
                 stillAsked(made)
                 val wallet = wallet ?: throw ModelError("no wallet is open")
-                val result = body(wallet)
+                val result = body(wallet, made)
                 if (generation != made || !isActive) {
                     dropped(result)
                     handoff.completeExceptionally(CancellationException("the request was cancelled"))

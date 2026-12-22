@@ -5,8 +5,9 @@
 //
 // 1. **Coins and paths**: the coins of the token that can be spent now (`spendable`), the ones that pay the amount
 //    (`chooseCoins`), each one's commitment checked and its path to the last sync's root (`coinPath`).
-// 2. **Fee in Dust**: the most valuable chain that can pay now (`feeChains`), its coin and its two paths (`dustFee`),
-//    its declared time checked against the grace period with a minute in hand; the ledger parameters the last sync read.
+// 2. **Fee in Dust**: every chain that can pay now (`feeChains`), those worth 0 included, each with its coin and its two
+//    paths (`dustFee`), their one declared time checked against the grace period with a minute in hand; the ledger
+//    parameters the last sync read. The library chooses which chains pay, as midnight-wallet does (spec 00105, F1).
 // 3. **The transaction**: `draftTransfer` of the Rust library; each spend's nullifier is then checked against the coin's.
 //
 // **The unproved transaction is a secret**: the inputs of its proofs hold the coin secret key and the Dust secret key,
@@ -40,8 +41,8 @@ import uniffi.ps_client.draftTransfer as ledgerDraftTransfer
 const val intentTtlSeconds: ULong = 1800uL
 
 /**
- * What a transfer takes, all of it public: the request, the coins chosen and their paths, the chain that pays and its
- * paths, the ledger parameters and the time. What the Rust library's `draftTransfer` is given.
+ * What a transfer takes, all of it public: the request, the coins chosen and their paths, the chains that can pay and
+ * their paths, the ledger parameters and the time. What the Rust library's `draftTransfer` is given.
  */
 class TransferInputs(
     val network: String,
@@ -52,11 +53,14 @@ class TransferInputs(
     val paths: List<MerklePath>,
     /** The coins with their paths, the root and its height, as `draftTransfer` takes them. */
     val shielded: ShieldedSpend,
-    /** The chain that pays, with its value at the declared time. */
-    val feeChain: FeeChain,
-    /** Its coin with both paths and roots. */
-    val dust: DustFee,
-    /** Until when the chain takes the Dust spend: its declared time plus the grace period, seconds since 1970. */
+    /**
+     * The chains that can pay, in ascending generation index, each with its value at the declared time. The draft's
+     * review names those that pay (`feeChains`).
+     */
+    val feeChains: List<FeeChain>,
+    /** In the same order, each one's coin with both paths and roots. */
+    val dust: List<DustFee>,
+    /** Until when the chain takes the Dust spends: their declared time plus the grace period, seconds since 1970. */
     val goodUntil: ULong,
     /** The ledger parameters in force, the ledger's tagged serialization (the core's parameters route). */
     val ledgerParameters: ByteArray,
@@ -112,23 +116,25 @@ fun transferInputs(
         root = paths.lastOrNull()?.root?.copyOf() ?: ByteArray(0), height = manifest.height.toULong(),
     )
 
-    // The fee, from the most valuable Dust coin that can pay now.
-    val from = feeChains(keys = keys, wallet = dust).firstOrNull()
-        ?: throw WalletError("no Dust coin of this wallet can pay a fee now: each is waiting for a sync to read its paths, or pays a transfer already sent")
+    // The fee: every Dust chain that can pay now; the library chooses among them.
+    val pool = feeChains(keys = keys, wallet = dust)
+    val first = pool.firstOrNull()
+        ?: throw WalletError("no Dust coin of this wallet can pay a fee now: it holds none, or each pays a transfer already sent")
     val grace = dustManifest.parameters?.dustGracePeriodSeconds ?: throw WalletError("the mod-dust manifest has no Dust parameters")
-    // Checked, as the Swift's `+` is: a grace period past any time is refused, not wrapped round.
-    if (grace > ULong.MAX_VALUE - from.ctime) throw WalletError("the mod-dust manifest's Dust grace period is out of range")
-    val goodUntil = from.ctime + grace
+    // Checked, as the Swift's `+` is: a grace period past any time is refused, not wrapped round. Every chain's paths are
+    // of one height: its block time is the spends' declared time.
+    if (grace > ULong.MAX_VALUE - first.ctime) throw WalletError("the mod-dust manifest's Dust grace period is out of range")
+    val goodUntil = first.ctime + grace
     // A minute in hand for the proofs and the block.
     if (now + 60uL > goodUntil) {
         throw WalletError(
-            "the Dust paths are of ${isoString(milliseconds = from.ctime.toLong() * 1000)}, too old for the chain to take a spend dated then: sync again",
+            "the Dust paths are of ${isoString(milliseconds = first.ctime.toLong() * 1000)}, too old for the chain to take a spend dated then: sync again",
         )
     }
-    val fee = dustFee(keys = keys, wallet = dust, from = from)
+    val fees = dustFees(keys = keys, wallet = dust, pool = pool)
     val ledgerParameters = Bytes.fromHex(if (hex.startsWith("0x")) hex.drop(2) else hex)
     return TransferInputs(
-        network = network, request = request, coins = coins.toList(), paths = paths.toList(), shielded = spend, feeChain = from, dust = fee,
+        network = network, request = request, coins = coins.toList(), paths = paths.toList(), shielded = spend, feeChains = pool, dust = fees,
         goodUntil = goodUntil, ledgerParameters = ledgerParameters, now = now,
     )
 }
@@ -139,7 +145,7 @@ fun transferInputs(
  * without having been cleared (the Swift's `deinit`).
  */
 class DraftedTransfer internal constructor(
-    /** The public figures: the coins spent, the payment and the change, the root, the fee and the chain that pays. */
+    /** The public figures: the coins spent, the payment and the change, the root, the fee and the chains that pay it. */
     val review: TransferReview,
     /** What the transfer was built from, all public. */
     val inputs: TransferInputs,

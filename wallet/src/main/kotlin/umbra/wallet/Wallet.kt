@@ -46,6 +46,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import uniffi.ps_client.TransferRequest
 import uniffi.ps_client.WalletKeys
 import umbra.client.Bytes
 import umbra.client.JSONValue
@@ -268,6 +269,9 @@ class Wallet private constructor(
     /** The last socket's record, kept after a stop. */
     private var stoppedSocket: SocketView? = null
 
+    /** The PIR clients of the tables a sync's calls read: the Rust library's; a test's stand-in. */
+    internal var pirTables: PirTables = rustPirTables
+
     init {
         // One step back for every file of both modules, drawn afresh for a first sync and never stored.
         this.options = options.sync.copy(stepBackDays = options.stepBackDays ?: (if (options.sync.startDate == null) 0 else drawStepBack()))
@@ -339,6 +343,13 @@ class Wallet private constructor(
          * specification sets no bound; the web wallet keeps the same one.
          */
         const val targetMoves = 5
+
+        /**
+         * The most syncs a draft runs for the paths of the coins it uses (Decision 8 of spec 00105). In each, the module
+         * of anything not synced reads every group the wallet lacks, in as many padded calls as they take, and the target
+         * height moves at most 5 times, as in every sync.
+         */
+        const val pathSyncs = 3
     }
 
     /** Where this wallet's data is stored: `wallet/<wallet identifier>/<first 12 hex digits of the server's SHA-256>`. */
@@ -351,7 +362,7 @@ class Wallet private constructor(
         SyncContext(
             client = ModuleClient(
                 base = server, module = module, transport = transport, meter = meter, heightAheadWait = options.heightAheadSeconds,
-                waitsBeyondCommitted = waitsBeyondCommitted, onWait = { log.add(it) },
+                waitsBeyondCommitted = waitsBeyondCommitted, onWait = { log.add(it) }, pirTables = pirTables,
             ),
             meter = meter, keys = keys, options = options, scanner = scanner, now = ::monotonicMilliseconds, log = { log.add(it) },
         )
@@ -369,7 +380,7 @@ class Wallet private constructor(
         val running = syncLock.withLock { syncing ?: mine.also { syncing = it } }
         if (running !== mine) return running.await()
         try {
-            val report = withContext(Dispatchers.IO) { runSync(progress) }
+            val report = withContext(Dispatchers.IO) { runSync(progress, allPaths = emptySet()) }
             mine.complete(report)
             return report
         } catch (error: Throwable) {
@@ -378,6 +389,116 @@ class Wallet private constructor(
         } finally {
             syncLock.withLock { if (syncing === mine) syncing = null }
         }
+    }
+
+    // Every coin a spend uses synced before its draft (Decision 8 of spec 00105).
+
+    /**
+     * The sync a draft runs for the paths of the coins it uses (Decision 8 of spec 00105): a sync in which the group
+     * tables of `modules` read every group the wallet lacks, in as many padded calls as they take (`UpdateHow.allPaths`);
+     * the other module syncs as any sync does. It starts after the sync under way; a sync asked for while it runs joins
+     * it. Kept as a sync's report.
+     */
+    internal suspend fun syncPaths(modules: Set<SyncModule>): SyncReport {
+        val mine = CompletableDeferred<SyncReport>()
+        while (true) {
+            val running = syncLock.withLock { syncing ?: mine.also { syncing = it } }
+            if (running === mine) break
+            try {
+                running.await()
+            } catch (error: Throwable) {
+                // The sync under way failed or was cancelled by its own caller: this one runs; cancelled itself, it stops.
+                currentCoroutineContext().ensureActive()
+            }
+            // Its caller has not taken it off yet.
+            syncLock.withLock { if (syncing === running) syncing = null }
+        }
+        try {
+            val report = withContext(Dispatchers.IO) { runSync(progress = null, allPaths = modules) }
+            mine.complete(report)
+            return report
+        } catch (error: Throwable) {
+            mine.completeExceptionally(error)
+            throw error
+        } finally {
+            syncLock.withLock { if (syncing === mine) syncing = null }
+        }
+    }
+
+    /**
+     * What a draft would use that is not synced (Decision 8 of spec 00105), each with its module and why; empty when
+     * everything is. `request`: a shielded transfer's, whose coins are chosen as its draft chooses them, among those that
+     * can be spent once synced (`spendable`); null for a NIGHT transfer or a dApp's fee, which use the Dust alone. The
+     * Dust is every chain that can pay a fee (not in a transfer sent) and every chain found and not checked yet (a
+     * candidate), for every draft: each pays its fee in Dust, and the draft chooses among all of them; a Dust half no
+     * private read of which passed yet (a first sync whose Dust read failed) is one entry, whatever its scan found. A
+     * module the server stopped serving (`404`) cannot be synced: it is one entry.
+     */
+    fun notSynced(request: TransferRequest?): List<Unsynced> {
+        val out = ArrayList<Unsynced>()
+        if (request != null) {
+            // The coins do not hold the amount: the draft says so.
+            val coins = try {
+                chooseCoins(spendable(shielded, type = Bytes.hex(request.tokenType)), amount = request.amount)
+            } catch (e: WalletError) {
+                emptyList()
+            }
+            if (coins.isNotEmpty() && served.shielded == false) {
+                out.add(Unsynced(module = SyncModule.shielded, why = notServedWhy(SyncModule.shielded)))
+            } else {
+                for (coin in coins) {
+                    val why = coinNotSynced(shielded, coin) ?: continue
+                    out.add(Unsynced(module = SyncModule.shielded, why = "the coin at position ${coin.position}: $why"))
+                }
+            }
+        }
+        val d = dust
+        if (d != null) {
+            val height = d.state.manifest?.height
+            if (served.dust == false) {
+                if (d.state.chains.isNotEmpty() || d.state.candidates.isNotEmpty()) out.add(Unsynced(module = SyncModule.dust, why = notServedWhy(SyncModule.dust)))
+            } else if (height != null) {
+                for (chain in d.state.chains) {
+                    if (chain.sentIn != null) continue
+                    val why = chainNotSynced(chain, height = height) ?: continue
+                    out.add(Unsynced(module = SyncModule.dust, why = "Dust chain ${chain.index}: $why"))
+                }
+                for (candidate in d.state.candidates) {
+                    out.add(Unsynced(module = SyncModule.dust, why = "Dust chain ${candidate.index}: found, its first coin not checked yet"))
+                }
+            } else {
+                // Which chains can pay is known only after a private read of the Dust half passed: the chains its scan
+                // found are checked there.
+                out.add(Unsynced(module = SyncModule.dust, why = dustNotSyncedYet))
+            }
+        }
+        return out.toList()
+    }
+
+    /**
+     * Syncs what a draft would use until all of it is synced (`notSynced`), whatever the age of the last sync: a sync for
+     * the paths of the modules concerned (`syncPaths`), then the check again, the shielded coins chosen again. At most
+     * `pathSyncs` syncs, whether they failed (a server error, a target that moved more than 5 times) or passed and left
+     * something unsynced (a group whose answer failed its check); none for a module the server does not serve. Returns
+     * the syncs run; throws `NotSynced`, naming each coin or chain still not synced and why, only then. Waiting for a
+     * sync is never a reason to refuse. `after`: the syncs for the same draft already run, which count against the bound
+     * (the owner of a following checks again once the messages held during them are applied). Cancelled, it throws
+     * `CancellationException`.
+     */
+    suspend fun syncFor(request: TransferRequest?, after: Int = 0): Int {
+        var missing = notSynced(request)
+        var syncs = after
+        var failed: String? = null
+        while (missing.isNotEmpty() && syncs < pathSyncs &&
+            missing.all { (if (it.module == SyncModule.shielded) served.shielded else served.dust) != false }
+        ) {
+            val report = syncPaths(missing.map { it.module }.toSet())
+            syncs += 1
+            failed = report.error
+            missing = notSynced(request)
+        }
+        if (missing.isNotEmpty()) throw NotSynced(missing = missing, syncs = syncs, failed = failed)
+        return syncs
     }
 
     /**
@@ -408,7 +529,7 @@ class Wallet private constructor(
         }
     }
 
-    private suspend fun runSync(progress: ((List<PhaseCost>) -> Unit)?): SyncReport {
+    private suspend fun runSync(progress: ((List<PhaseCost>) -> Unit)?, allPaths: Set<SyncModule>): SyncReport {
         val meter = Meter()
         val log = LogLines()
         val startedAt = isoNow()
@@ -424,7 +545,7 @@ class Wallet private constructor(
                 }
             }
             try {
-                run(meter, log, sync = true, readFiles = true, given = null)
+                run(meter, log, sync = true, readFiles = true, given = null, allPaths = allPaths)
             } finally {
                 ticker?.cancel()
                 progress?.invoke(meter.phases)
@@ -505,17 +626,32 @@ class Wallet private constructor(
      * for a sync or once what was found is due after the wallet's delay, the private read at T: the manifest of T, the
      * masks that changed and the calls, padded as always. When T is no longer served (it left the window, or a file's
      * bytes of T are gone), both halves read every file again as of a newer T, at most `targetMoves` times; a half's
-     * private read is made once a run. A half that fails goes back to what it held before the pass that failed, in
-     * memory and in storage; the other's result stands. `readFiles` false: a topic message in step brought the files
-     * to `given` (a half at another height reads its own). Throws nothing: a cancellation ends it as an error, and
-     * `runSync` and `update` look at the coroutine's cancellation after it.
+     * private read is made once a target, so a half that read privately reads again at the new T (with no second
+     * shielded `paths` call: one a sync, but in the sync a spend runs for its paths), and a private read made goes on at
+     * the new T. A half that fails goes back to
+     * what it held before the pass that failed, in memory and in storage; the other's result stands. `readFiles` false:
+     * a topic message in step brought the files to `given` (a half at another height reads its own). Throws nothing: a
+     * cancellation ends it as an error, and `runSync` and `update` look at the coroutine's cancellation after it.
      *
      * Then the unshielded outputs, for a wallet that reads them: at every sync, and at an update while the topic does
      * not keep them current. After the halves, never beside them: its rows are saved in the wallet's record, which a
      * half's failed pass puts back. Its failure is its own (`readUnshielded` never throws).
+     *
+     * `allPaths`: the modules whose private reads are those of the sync a spend runs for its paths (`syncPaths`).
      */
-    private suspend fun run(meter: Meter, log: LogLines, sync: Boolean, readFiles: Boolean, given: Long?): RunOutcome {
-        val out = runHalves(meter, log, sync = sync, readFiles = readFiles, given = given)
+    private suspend fun run(
+        meter: Meter,
+        log: LogLines,
+        sync: Boolean,
+        readFiles: Boolean,
+        given: Long?,
+        allPaths: Set<SyncModule> = emptySet(),
+    ): RunOutcome {
+        val due = privateReadDue()
+        val out = runHalves(meter, log, sync = sync, readFiles = readFiles, given = given, allPaths = allPaths)
+        // A run whose private read was due or made: when it failed, before or in that read, the read waits for a new
+        // height (spec 00105, B6).
+        if ((out.privateRead || due) && currentCoroutineContext().isActive) privateReadFailedAt = if (out.errors.isEmpty()) null else (heightSeen ?: 0)
         val half = unshielded
         if (half != null && currentCoroutineContext().isActive && (sync || (half.served != false && !unshieldedFollowed))) {
             out.unshielded = readUnshielded(meter)
@@ -523,7 +659,7 @@ class Wallet private constructor(
         return out
     }
 
-    private suspend fun runHalves(meter: Meter, log: LogLines, sync: Boolean, readFiles: Boolean, given: Long?): RunOutcome {
+    private suspend fun runHalves(meter: Meter, log: LogLines, sync: Boolean, readFiles: Boolean, given: Long?, allPaths: Set<SyncModule>): RunOutcome {
         val out = RunOutcome()
         fun label(half: Half): String =
             if (sync) (if (half == Half.shielded) "shielded sync" else "Dust sync") else (if (half == Half.shielded) "shielded" else "Dust")
@@ -549,6 +685,9 @@ class Wallet private constructor(
         if (served.shielded != false) alive.add(Half.shielded)
         if (dust != null && served.dust != false) alive.add(Half.dust)
         val privateDone = mutableSetOf<Half>()
+        // The halves whose private read is at the current target: a move empties it, so both halves end at one height
+        // (spec 00105, B3, Decision 2).
+        val readAtTarget = mutableSetOf<Half>()
         val mismatched = mutableSetOf<Half>()
         var tails = readFiles
         var moves = 0
@@ -619,6 +758,7 @@ class Wallet private constructor(
                 return false
             }
             tails = true
+            readAtTarget.clear()
             log.add("${gone.values.joinToString("; ") { it.message }}: every file read again as of height $target")
             return true
         }
@@ -648,15 +788,18 @@ class Wallet private constructor(
                 is HalfResult.failed -> if (!leftOut(Half.dust, d.error)) fail(Half.dust, d.error)
                 null -> {}
             }
-            see(target)
+            // The target counts as seen only for a half that passed: a refused one may name a height no server reached
+            // (spec 00105, B1).
+            if (s is HalfResult.passed || d is HalfResult.passed) see(target)
             if (gone.isNotEmpty()) {
                 if (move(gone)) continue
                 break
             }
             noteChainsToCheck()
-            // (3) and (4): the private read at T, for a sync, or once what was found is due; each half's once a run.
-            val due = sync || privateReadDue()
-            val wants = if (due) alive - privateDone else emptySet()
+            // (3) and (4): the private read at T, for a sync, or once what was found is due; each half's once a target.
+            // A private read made before the target moved goes on at the new one (spec 00105, B3).
+            val due = sync || out.privateRead || privateReadDue()
+            val wants = if (due) alive - readAtTarget else emptySet()
             if (wants.isEmpty() || !currentCoroutineContext().isActive) break
             if (!sync && !out.privateRead) {
                 log.add(
@@ -666,13 +809,17 @@ class Wallet private constructor(
             }
             out.privateRead = true
             val read = UpdateHow(target = target, tails = false, privateRead = true)
-            val (ps, pd) = pass(meter, log, runShielded = wants.contains(Half.shielded), runDust = wants.contains(Half.dust), how = read)
+            val (ps, pd) = pass(
+                meter, log, runShielded = wants.contains(Half.shielded), runDust = wants.contains(Half.dust), how = read,
+                pathsCalled = privateDone.contains(Half.shielded), allPaths = allPaths,
+            )
             when (ps) {
                 is HalfResult.passed -> {
                     privateDone.add(Half.shielded)
+                    readAtTarget.add(Half.shielded)
                     scannedShielded += ps.value.scanned
                     foundShielded += ps.value.found
-                    out.shielded = ps.value.summary?.over(entries = scannedShielded, candidates = foundShielded)
+                    out.shielded = ps.value.summary?.over(entries = scannedShielded, candidates = foundShielded, earlier = out.shielded)
                 }
                 is HalfResult.gone -> gone[Half.shielded] = ps.refusal
                 is HalfResult.failed -> if (!leftOut(Half.shielded, ps.error)) fail(Half.shielded, ps.error)
@@ -681,8 +828,9 @@ class Wallet private constructor(
             when (pd) {
                 is HalfResult.passed -> {
                     privateDone.add(Half.dust)
+                    readAtTarget.add(Half.dust)
                     foundDust += pd.value.found
-                    out.dust = pd.value.summary?.over(candidates = foundDust)
+                    out.dust = pd.value.summary?.over(candidates = foundDust, earlier = out.dust)
                 }
                 is HalfResult.gone -> gone[Half.dust] = pd.refusal
                 is HalfResult.failed -> if (!leftOut(Half.dust, pd.error)) fail(Half.dust, pd.error)
@@ -700,7 +848,8 @@ class Wallet private constructor(
         filesAt = filesAt.copy(shielded = shielded.state.filesHeight)
         if (d != null) filesAt = filesAt.copy(dust = d.state.filesHeight)
         // The ledger parameters, read with every private read that passed in part: how long a path stays valid, and the
-        // fee prices. Not once the run is cancelled; cancelled during the read, the run ends as it would have.
+        // fee prices. Not once the run is cancelled; cancelled during the read, the run ends as it would have. A failed
+        // read leaves none, so a draft refuses and a transfer syncs first (spec 00105, B4).
         if (privateDone.isNotEmpty() && currentCoroutineContext().isActive) {
             try {
                 meter.phase("parameters") { note ->
@@ -709,6 +858,9 @@ class Wallet private constructor(
                         parameters = read
                         note("shieldedRootTtl ${read["shieldedRootTtl"]?.let { jsString(it) } ?: "undefined"} s")
                     } catch (error: Exception) {
+                        parameters = null
+                        // A cancellation is not a note: the run ends with it (spec 00105, B5).
+                        if (error is CancellationException) throw error
                         note("not read: ${errorMessage(error)}")
                     }
                 }
@@ -718,8 +870,9 @@ class Wallet private constructor(
         }
         // The transfers sent (plan 00068), as the web wallet's `#run` does: after a run that passed and read privately, a
         // coin seen spent, or a transfer the chain can no longer take, frees its marks. A sync dates what the wallet holds
-        // (`syncedAt`): a transfer's review syncs first when that is older than 3 minutes.
-        if (out.errors.isEmpty() && privateDone.isNotEmpty()) {
+        // (`syncedAt`): a transfer's review syncs first when that is older than 3 minutes. A run cancelled by now is
+        // neither dated nor settles (spec 00105, B5).
+        if (out.errors.isEmpty() && privateDone.isNotEmpty() && currentCoroutineContext().isActive) {
             if (sync) syncedAt = currentMilliseconds()
             try {
                 settleSent()
@@ -735,7 +888,9 @@ class Wallet private constructor(
      * One pass of both halves at once on `meter` (`UpdateHow`): what each did. A half that failed, or whose target
      * height is gone, goes back to what it held before the pass, in memory and in storage (`SyncJournal`); the other's
      * result stands. Both failing: storage goes back whole. A cancellation stops both halves, which go back as for a
-     * failure; it is not thrown here (the run looks at it).
+     * failure; it is not thrown here (the run looks at it). `pathsCalled`: the shielded half sent its `paths` call
+     * earlier in the run, and sends none in this pass (but in the sync a spend runs for its paths). `allPaths`: the
+     * modules whose private read reads every group the wallet lacks (`UpdateHow.allPaths`).
      */
     private suspend fun pass(
         meter: Meter,
@@ -743,6 +898,8 @@ class Wallet private constructor(
         runShielded: Boolean,
         runDust: Boolean,
         how: UpdateHow,
+        pathsCalled: Boolean = false,
+        allPaths: Set<SyncModule> = emptySet(),
         waitsBeyondCommitted: Boolean = true,
     ): Pair<HalfResult<ModuleUpdate<ShieldedSummary>>?, HalfResult<ModuleUpdate<DustSummary>>?> {
         val shieldedBefore = shielded.snapshot()
@@ -752,14 +909,16 @@ class Wallet private constructor(
         val shieldedContext = context(SyncModule.shielded, meter, log, waitsBeyondCommitted = waitsBeyondCommitted)
         val dustContext = context(SyncModule.dust, meter, log, waitsBeyondCommitted = waitsBeyondCommitted)
         val dustHalf = if (runDust) dust else null
+        val shieldedHow = how.copy(callsPaths = !pathsCalled, allPaths = allPaths.contains(SyncModule.shielded))
+        val dustHow = how.copy(allPaths = allPaths.contains(SyncModule.dust))
         journal.begin()
         var s: Result<ModuleUpdate<ShieldedSummary>>? = null
         var d: Result<ModuleUpdate<DustSummary>>? = null
         try {
             coroutineScope {
                 val jobs = listOfNotNull(
-                    if (runShielded) launch { s = outcome { updateShielded(shieldedContext, shielded, how) } } else null,
-                    if (dustHalf != null) launch { d = outcome { updateDust(dustContext, dustHalf, how) } } else null,
+                    if (runShielded) launch { s = outcome { updateShielded(shieldedContext, shielded, shieldedHow) } } else null,
+                    if (dustHalf != null) launch { d = outcome { updateDust(dustContext, dustHalf, dustHow) } } else null,
                 )
                 // Each half ends, cancelled or not, before what it did is looked at.
                 withContext(NonCancellable) { for (job in jobs) job.join() }
@@ -889,12 +1048,19 @@ class Wallet private constructor(
             return heights.minOrNull()
         }
 
+    /** The height seen when a run's private read last failed; null once one passes. */
+    internal var privateReadFailedAt: Long? = null
+
     /**
      * Whether the private read of what was found is due: something waits, and the wallet's delay (`readDelay` blocks)
-     * has passed since the oldest of it was found.
+     * has passed since the oldest of it was found. A private read that failed is not due again before a new height
+     * arrives: the follower runs a due read at once, so a save that keeps failing would send reads back to back (spec
+     * 00105, B6).
      */
     fun privateReadDue(): Boolean {
         val since = pendingSince ?: return false
+        val failed = privateReadFailedAt
+        if (failed != null && (heightSeen ?: 0) <= failed) return false
         val now = heightSeen ?: return true
         return now - since >= readDelay
     }
@@ -903,8 +1069,11 @@ class Wallet private constructor(
     val readIn: Long?
         get() {
             val since = pendingSince ?: return null
-            val now = heightSeen ?: return 0
-            return maxOf(0L, since + readDelay - now)
+            var left = heightSeen?.let { maxOf(0L, since + readDelay - it) } ?: 0L
+            // A private read that failed waits for a new height (spec 00105, B6).
+            val failed = privateReadFailedAt
+            if (failed != null) left = maxOf(left, failed + 1 - (heightSeen ?: 0))
+            return left
         }
 
     /**
@@ -1004,6 +1173,82 @@ class Wallet private constructor(
         } finally {
             unshieldedReads += 1
         }
+    }
+
+    /**
+     * The NIGHT rows a dApp's fee allowance counts, read where the wallet lacks what the draft of `transaction` needs
+     * (spec 00105, Decisions 10 and 11; `withNightRows`, as the web wallet's `draftBalance` reads them): the block time
+     * and the flag `registeredForDustGeneration` of the unspent NIGHT rows the draft counts (`readNightFields`, with the
+     * library's draft at `now`, seconds since 1970, under `parameters` as the probe, `countsNightOf`). With `since` (the
+     * NIGHT rows a first read left, `NightRowsRead.rows`), first one read of the routes as a catch-up for NIGHT a frame
+     * missed (`readUnshielded`, which never throws: its failure stays the half's `problem`, as a sync's does), and nothing
+     * more when the rows are still `since`, whatever changed them since the first read (a frame the follower applied
+     * counts). Called from the wallet's owner, one call at a time, as a sync is; a wallet that does not read its rows reads
+     * nothing.
+     *
+     * `hold` runs the read with the follower's frames held and applies them once it ends (the app model's; by default the
+     * read alone). Once those frames are applied, the NIGHT rows are compared with those the read left: NIGHT a frame
+     * held during the read brought differs (during the read before the draft, a catch-up the routes brought nothing to,
+     * or one that changed other rows), and its fields are read then on the rows as they now are (the probe, then the
+     * fill), once, with the frames held again; a catch-up whose rows then differ from `since` drafts again. A frame that
+     * arrives during that read waits for the next request; a frame's row has no block time and no flag, so it is read
+     * before the draft, which would refuse it for the flag. That read is not a sync: the bound of the syncs is unchanged.
+     *
+     * `hold` returns whether the read covers what the socket brought during it (`Follow.releaseFrames`). When it does not
+     * (a frame that waited was lost with the socket, or still waits for the follower's own read), a catch-up reads the
+     * routes once more, with the frames held again, before that comparison.
+     *
+     * Without `catchUp`, `since` is compared with the rows as they are, with no read of the routes: for a draft refused for
+     * a row without its flag, which a frame applied after the first read brings.
+     */
+    suspend fun readNightRows(
+        transaction: ByteArray,
+        now: ULong,
+        since: List<UnshieldedRow>?,
+        catchUp: Boolean = true,
+        parameters: JSONValue? = this.parameters,
+        hold: suspend (read: suspend () -> Unit) -> Boolean = { it(); true },
+    ): NightRowsRead {
+        var read = NightRowsRead(changed = false, refusal = null, rows = since ?: emptyList())
+        val covered = hold { read = readNightRowsHeld(transaction, now, since, catchUp, parameters) }
+        val half = unshielded
+        if (half == null || read.refusal != null) return read
+        val again = since != null && catchUp && !covered
+        if (!again && half.nightRows() == read.rows) return read
+        val left = read
+        hold {
+            if (again) readUnshielded()
+            if (half.nightRows() != left.rows) {
+                // The rows as they are before this hold's own frames are applied: a later read compares with these.
+                val fields = readNightRowsHeld(transaction, now, since = null, catchUp = false, parameters = parameters)
+                read = NightRowsRead(
+                    changed = if (since != null) fields.rows != since else left.changed || fields.changed, refusal = fields.refusal, rows = fields.rows,
+                )
+            }
+        }
+        return read
+    }
+
+    /** `readNightRows`'s read, with the follower's frames held. */
+    private suspend fun readNightRowsHeld(
+        transaction: ByteArray,
+        now: ULong,
+        since: List<UnshieldedRow>?,
+        catchUp: Boolean,
+        parameters: JSONValue?,
+    ): NightRowsRead {
+        val half = unshielded ?: return NightRowsRead(changed = false, refusal = null, rows = emptyList())
+        if (since != null) {
+            if (catchUp) readUnshielded()
+            if (half.nightRows() == since) return NightRowsRead(changed = false, refusal = null, rows = since)
+        }
+        val read = withContext(Dispatchers.IO) {
+            readNightFields(UnshieldedClient(base = server, transport = transport), half) { probed ->
+                countsNightOf(keys = keys, network = network, parameters = parameters, transaction = transaction, unshielded = half, probed = probed, now = now)
+            }
+        }
+        val after = half.nightRows()
+        return NightRowsRead(changed = if (since != null) after != since else read.changed, refusal = read.refusal, rows = after)
     }
 
     /**
@@ -1254,9 +1499,11 @@ data class FeeChain(
 )
 
 /**
- * The chains whose last coin can pay a fee now, most valuable first: checked at the last sync, not spent by a transfer
- * sent, both paths read at the last sync's height, and made before its block time. Ported from `feeChains` of the web
- * wallet's `src/send/dust.ts` (the rest of that file is sending, phase 8 of the plan).
+ * The chains whose last coin can pay a fee now, as midnight-wallet's pool holds them: in ascending generation index,
+ * those worth 0 included. Each is checked at the last sync, not spent by a transfer sent or held by a dApp's transaction
+ * (both mark it, `sentIn`), both its paths read at the last sync's height, its coin made before that height's block
+ * time; all are valued at that one time. The Rust library's drafts take them all and choose which pay (spec 00105, F1).
+ * Ported from `feeChains` of the web wallet's `src/send/dust.ts` (the rest of that file is sending, phase 8 of the plan).
  */
 fun feeChains(keys: WalletKeys, wallet: DustWallet): List<FeeChain> {
     val m = wallet.state.manifest ?: return emptyList()
@@ -1272,7 +1519,53 @@ fun feeChains(keys: WalletKeys, wallet: DustWallet): List<FeeChain> {
         val value = chainValue(owner = owner, chain = chain, now = (ctime / 1000).toULong(), parameters = parameters)
         out.add(FeeChain(chain = chain, value = value, ctime = (ctime / 1000).toULong(), height = m.height))
     }
-    return out.sortedWith { a, b -> compareDecimal(b.value, a.value) }
+    return out.sortedBy { it.chain.index }
+}
+
+/** Something a draft would use that is not synced (Decision 8 of spec 00105): its module, and what it is and why, in words. */
+data class Unsynced(val module: SyncModule, val why: String)
+
+/** The entry of a module the server does not serve (`404`): it cannot be synced. */
+internal fun notServedWhy(module: SyncModule): String =
+    if (module == SyncModule.shielded) {
+        "the server does not serve mod-shielded (404): the coins cannot be synced"
+    } else {
+        "the server does not serve mod-dust (404): the Dust chains cannot be synced"
+    }
+
+/** The entry of a Dust half no private read of which passed yet. */
+internal const val dustNotSyncedYet = "the wallet's Dust has not synced yet"
+
+/**
+ * What a draft uses that is still not synced after the syncs for its paths (`Wallet.syncFor`): each coin or chain and
+ * why, the syncs run, and the last one's failure (null when it passed).
+ */
+class NotSynced(val missing: List<Unsynced>, val syncs: Int, val failed: String?) : Exception() {
+    /** Each coin (by position) or chain (by generation index) and why, the syncs and the last one's failure. */
+    override val message: String
+        get() = missing.joinToString("; ") { it.why } + after(failed?.let { "; the last failed: $it" } ?: "")
+
+    /**
+     * The same for a dApp's page, which is not told the positions of the wallet's coins or the indexes of its Dust
+     * chains, nor a sync's failure (it may name them): how many of each are not synced, a module not served, the syncs,
+     * and whether the last failed.
+     */
+    val forPage: String
+        get() {
+            // The entries that name no coin and no chain.
+            val plain = listOf(notServedWhy(SyncModule.shielded), notServedWhy(SyncModule.dust), dustNotSyncedYet)
+            val parts = missing.map { it.why }.filter { it in plain }.toMutableList()
+            val named = missing.filter { it.why !in plain }
+            val coins = named.count { it.module == SyncModule.shielded }
+            val chains = named.count { it.module == SyncModule.dust }
+            if (coins > 0) parts.add("$coins coin${if (coins == 1) "" else "s"} not synced")
+            if (chains > 0) parts.add("$chains Dust chain${if (chains == 1) "" else "s"} not synced")
+            return parts.joinToString("; ") + after(if (failed == null) "" else ", the last of which failed")
+        }
+
+    override fun toString(): String = message
+
+    private fun after(last: String): String = if (syncs == 0) "" else " (after $syncs sync${if (syncs == 1) "" else "s"} for the paths$last)"
 }
 
 /**

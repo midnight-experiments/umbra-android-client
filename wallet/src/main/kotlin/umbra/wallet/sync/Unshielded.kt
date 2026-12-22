@@ -18,6 +18,12 @@
 // - Balances are the sums, by token type, of the rows with no spent height. An output used in a transfer this wallet
 //   sent is marked with that transfer's hash until a row shows it spent: it stays in the balance and is left out of
 //   what can be spent.
+// - A row keeps `registeredForDustGeneration` (whether its NIGHT already generates Dust), as the server gives it; a
+//   route's row never takes it away, nor the block time. The unspent NIGHT rows go to the Rust library's draft of a
+//   dApp's fee and its check before the hand-back (`nightOutputs`), which count a registration's fee allowance from
+//   them (spec 00105, Decisions 10 and 11). A row a topic's frame brought has no block time, and one stored before the
+//   wallet kept the flag has none: when the draft counts such a row, both are read from `changes` before it
+//   (`readNightFields`, as the web wallet's `readBlockTimes`).
 //
 // A read is applied only when every page of it came, each was of the routes' shape and of the first page's height and
 // hash, no row is above that height, and no row contradicts another; and it is saved before it counts:
@@ -28,7 +34,12 @@
 
 package umbra.wallet
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.Serializable
+import umbra.client.Bytes
+import uniffi.ps_client.NightOutput
+import java.time.OffsetDateTime
+import java.time.format.DateTimeFormatter
 
 /** A row the wallet holds: the server's, and the wallet's own mark. */
 @Serializable
@@ -159,6 +170,44 @@ class UnshieldedWallet internal constructor(
         state.outputs.filter { it.row.tokenType == type && it.row.spentHeight == null && it.sentIn == null }
 
     /**
+     * This wallet's unspent NIGHT as the Rust library's draft of a dApp's fee and its check take it (`NightOutput`): each
+     * unspent NIGHT row at its block time in milliseconds (the library takes whole seconds, rounded down, as the
+     * ledger's creation time), with its `registeredForDustGeneration` as held (null: the server did not say). A row
+     * without a block time that reads is given at `now` (seconds since 1970): the library sees it, so a counted row
+     * without the flag is refused, and counts nothing it generated, as the node counts no more than it really did.
+     */
+    fun nightOutputs(now: ULong): List<NightOutput> = nightOutputs(now = now, probing = null)
+
+    /** This wallet's NIGHT rows, spent or not: what a read of them compares with (`NightRowsRead.rows`). */
+    fun nightRows(): List<UnshieldedRow> = state.outputs.map { it.row }.filter { it.tokenType == nightTokenType }
+
+    /**
+     * `nightOutputs`, or with `probing` (row keys) the rows of a probe of the library's draft (`countsNightOf`): the rows
+     * of `probing` without their flag, every other row with its flag or false. The library refuses a counted row without
+     * the flag before it counts what NIGHT generated, so such a probe is refused for the flag exactly when the draft
+     * counts a row of `probing`.
+     */
+    internal fun nightOutputs(now: ULong, probing: Set<String>?): List<NightOutput> = state.outputs.mapNotNull { o ->
+        val row = o.row
+        if (row.tokenType != nightTokenType || row.spentHeight != null) return@mapNotNull null
+        if (row.outputNo < 0 || row.outputNo > UInt.MAX_VALUE.toLong()) return@mapNotNull null
+        val at = row.blockTime?.let(::blockTimeMilliseconds)?.toULong() ?: (now * 1000uL)
+        val generates = when {
+            probing == null -> row.registeredForDustGeneration
+            row.key in probing -> null
+            else -> row.registeredForDustGeneration ?: false
+        }
+        NightOutput(
+            intentHash = Bytes.fromHex(row.intentHash), outputNo = row.outputNo.toUInt(), value = row.value, blockTimeMs = at,
+            registeredForDustGeneration = generates,
+        )
+    }
+
+    /** Whether the row `o` is unspent NIGHT that lacks its block time or its flag (`fillNightRows`). */
+    internal fun lacksNightFields(o: UnshieldedOutput): Boolean =
+        o.row.tokenType == nightTokenType && o.row.spentHeight == null && (o.row.blockTime == null || o.row.registeredForDustGeneration == null)
+
+    /**
      * Each row replaces the wallet's copy of the same intent hash and output number, which keeps its mark; a row it did
      * not hold is added, in creation order. Returns how many rows were new or differed.
      */
@@ -179,8 +228,12 @@ class UnshieldedWallet internal constructor(
             }
             val held = outputs[index].row
             if (held == row) continue
-            // A row a frame brought has no block time: a route's row never takes one away.
-            val next = row.copy(blockTime = row.blockTime ?: held.blockTime)
+            // A row a frame brought has no block time: a route's row never takes one away, nor whether its NIGHT
+            // generates Dust.
+            val next = row.copy(
+                blockTime = row.blockTime ?: held.blockTime,
+                registeredForDustGeneration = row.registeredForDustGeneration ?: held.registeredForDustGeneration,
+            )
             if (next == held) continue
             outputs[index] = outputs[index].copy(row = next)
             changed += 1
@@ -219,7 +272,7 @@ class UnshieldedWallet internal constructor(
             val created = message.created.map { c ->
                 UnshieldedRow(
                     intentHash = c.intentHash, outputNo = c.outputNo, tokenType = c.tokenType, value = c.value, height = height, txIndex = c.txIndex,
-                    blockTime = c.blockTime, spentHeight = null, spentTxIndex = null,
+                    blockTime = c.blockTime, spentHeight = null, spentTxIndex = null, registeredForDustGeneration = c.registeredForDustGeneration,
                 )
             }
             val known = HashMap<String, UnshieldedRow>()
@@ -390,4 +443,107 @@ internal suspend fun readUnshielded(client: UnshieldedClient, wallet: Unshielded
     }
     wallet.lastRead = UnshieldedReadView(read = read, at = isoNow())
     return read
+}
+
+/**
+ * A row's block time (ISO 8601, as `Date.parse` reads it) in milliseconds since 1970, rounded down to the millisecond;
+ * null for text that is not a time, or a time before 1970.
+ */
+internal fun blockTimeMilliseconds(iso: String): Long? {
+    val time = runCatching { OffsetDateTime.parse(iso, DateTimeFormatter.ISO_OFFSET_DATE_TIME) }.getOrNull() ?: return null
+    val instant = time.toInstant()
+    val ms = runCatching { Math.addExact(Math.multiplyExact(instant.epochSecond, 1000L), (instant.nano / 1_000_000).toLong()) }.getOrNull()
+    return if (ms == null || ms < 0) null else ms
+}
+
+/**
+ * The block times of this wallet's unspent NIGHT rows that have none, and whether their NIGHT generates Dust where the
+ * wallet does not know (the web wallet's `readBlockTimes`): a topic's message carries no block time, a row stored
+ * before the wallet kept the flag has none, and the changes since the synced height do not give such rows again. Read
+ * from `changes` above the height before `lowest` (by default the lowest of them; every output, by `outputs`, when it
+ * is 0), every page; only those two fields are taken, of the rows that lack one. Saved when it filled any; nothing is
+ * kept of a read that fails or cannot be saved. Returns how many rows it filled.
+ */
+internal suspend fun fillNightRows(client: UnshieldedClient, wallet: UnshieldedWallet, lowest: Long? = null): Int {
+    val missing = wallet.state.outputs.filter(wallet::lacksNightFields)
+    if (missing.isEmpty()) return 0
+    val address = wallet.address
+    val lowest = lowest ?: missing.minOf { it.row.height }
+    val got = everyPage { cursor ->
+        if (lowest == 0L) client.outputs(address = address, cursor = cursor) else client.changes(address = address, since = lowest - 1, cursor = cursor)
+    }
+    val given = HashMap<String, UnshieldedRow>()
+    for (row in got.rows) given[row.key] = row
+    val before = wallet.state
+    var filled = 0
+    val outputs = before.outputs.map { o ->
+        val row = if (wallet.lacksNightFields(o)) given[o.row.key] else null
+        if (row == null) return@map o
+        val blockTime = o.row.blockTime ?: row.blockTime
+        val generates = o.row.registeredForDustGeneration ?: row.registeredForDustGeneration
+        if (blockTime == o.row.blockTime && generates == o.row.registeredForDustGeneration) return@map o
+        filled += 1
+        o.copy(row = o.row.copy(blockTime = blockTime, registeredForDustGeneration = generates))
+    }
+    if (filled == 0) return 0
+    wallet.state = before.copy(outputs = outputs)
+    try {
+        wallet.save()
+    } catch (e: Exception) {
+        wallet.state = before
+        throw e
+    }
+    return filled
+}
+
+/**
+ * What a read of the NIGHT rows a dApp's fee counts did (`Wallet.readNightRows`): whether the rows differ from those it
+ * was asked against or, asked against none, whether it gave a row its block time or its flag; the refusal of a read that
+ * failed, `InternalError` in the web wallet's words (null when it passed or read nothing); and this wallet's NIGHT rows
+ * after it, spent or not, which a later read compares with.
+ */
+class NightRowsRead(val changed: Boolean, val refusal: ConnectorError?, val rows: List<UnshieldedRow>)
+
+/**
+ * The block time and the flag of the NIGHT rows a dApp's transaction counts toward a fee allowance, where the wallet
+ * lacks them, read before the draft (spec 00105, Decisions 10 and 11; the web wallet's `draftBalance`, which reads
+ * them for the inputs its transaction registers). `counted` tells whether the library's draft counts any row of a set
+ * (their keys; `countsNightOf`): nothing is read when it counts none of the rows that lack one. Otherwise they are read
+ * from `changes` above the height before the lowest row it counts (`fillNightRows`), found by halving the rows in
+ * height order. A read that fails, or cannot be saved, keeps nothing and refuses `InternalError`, in the web wallet's
+ * words: the creation time when a counted row lacks its block time, else whether its NIGHT generates Dust.
+ */
+suspend fun readNightFields(client: UnshieldedClient, wallet: UnshieldedWallet, counted: (Set<String>) -> Boolean): NightRowsRead {
+    val lacking = wallet.state.outputs.filter(wallet::lacksNightFields).sortedBy { it.row.height }
+    fun keys(rows: List<UnshieldedOutput>): Set<String> = rows.mapTo(HashSet()) { it.row.key }
+    if (lacking.isEmpty() || !counted(keys(lacking))) return NightRowsRead(changed = false, refusal = null, rows = wallet.nightRows())
+    // The shortest run from the lowest that holds a counted row ends at the lowest counted row.
+    var low = 0
+    var high = lacking.lastIndex
+    while (low < high) {
+        val middle = (low + high) / 2
+        if (counted(keys(lacking.subList(0, middle + 1)))) high = middle else low = middle + 1
+    }
+    val failure: Exception = try {
+        val filled = fillNightRows(client, wallet, lowest = lacking[low].row.height)
+        return NightRowsRead(changed = filled > 0, refusal = null, rows = wallet.nightRows())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        e
+    }
+    // Whatever the failure's text holds, the page is never told the address. The web wallet names an error by its class.
+    val described = when (failure) {
+        is UnshieldedNotServed -> "NotServed: ${failure.description}"
+        is SinceAhead -> "SinceAhead: ${failure.description}"
+        else -> describeError(failure)
+    }
+    val reason = described.replace(wallet.address, "…")
+    val timeless = lacking.filter { it.row.blockTime == null }
+    val refusal = if (timeless.isNotEmpty() && counted(keys(timeless))) {
+        ConnectorError(ConnectorErrorCode.internalError, "the creation time of this wallet's NIGHT the transaction registers could not be read: $reason")
+    } else {
+        ConnectorError(ConnectorErrorCode.internalError, "whether this wallet's NIGHT the transaction registers already generates Dust could not be read: $reason")
+    }
+    return NightRowsRead(changed = false, refusal = refusal, rows = wallet.nightRows())
 }

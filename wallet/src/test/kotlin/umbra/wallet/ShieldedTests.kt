@@ -17,7 +17,9 @@ import umbra.client.Bytes
 import umbra.client.Failure
 import umbra.client.JSONValue
 import umbra.client.Vectors
+import umbra.client.groupSize
 import umbra.client.ints
+import umbra.client.nodeBytes
 import umbra.client.unwrap
 import uniffi.ps_client.WalletKeys
 
@@ -82,6 +84,33 @@ class ShieldedTests {
             }
         }
         assertTrue(settled > 5)
+    }
+
+    /**
+     * Two coins of one group whose paths were assembled at height 7: a later check at 7 fails for the first, the group's
+     * record is dropped, and neither coin keeps the height its path came from (spec 00105, B2).
+     */
+    @Test
+    fun testAFailedPathCheckClearsTheHeightOfEveryCoinInItsGroup() {
+        fun hex(byte: Int): String = "%02x".format(byte).repeat(32)
+        fun coin(position: Long, byte: Int): WalletCoin = WalletCoin(
+            position = position, commitment = hex(byte), nonce = hex(0), type = hex(0), value = "1", nullifier = hex(0xee), foundAt = 5,
+            spentEntries = emptyList(), spend = null, cleanReads = emptyList(), pathHeight = 7, sentIn = null,
+        )
+        val coins = listOf(coin(0, 1), coin(1, 2))
+        val record = ByteArray(groupSize * nodeBytes)
+        record.fill(1, 0, nodeBytes)
+        record.fill(2, nodeBytes, 2 * nodeBytes)
+        val groups = mapOf(0L to GroupRecord(record = record, full = false, height = 7))
+        val logged = ArrayList<String>()
+        val out = assemblePaths(coins, groups = groups, unspent = listOf(0, 1), height = 7, log = { logged.add(it) }) { position, _ ->
+            if (position == 0L) throw WalletError("the path does not lead to the root")
+        }
+        assertEquals(0, out.assembled)
+        assertEquals(1, out.failed)
+        assertNull("the record is dropped", out.groups[0L])
+        assertEquals("neither coin is spendable until its group is read again", listOf<Long?>(null, null), out.coins.map { it.pathHeight })
+        assertEquals(1, logged.size)
     }
 }
 

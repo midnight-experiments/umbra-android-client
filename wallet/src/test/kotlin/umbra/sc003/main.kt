@@ -15,11 +15,12 @@
 //   exits 1 unless that balance is VALUE; with `--received` and `--at` (the receipt's check), unless the wallet holds an
 //   output of VALUE of the token made by the transaction at that block and index (the record's `inBlock` and
 //   `txIndex`), so another transfer to the wallet meanwhile cannot pass for it.
-// - The send, in the steps of the app's Send for an unshielded transfer (`TransferModel`): a sync; the unproved
+// - The send, in the steps of the app's Send for an unshielded transfer (`TransferModel`): a sync; the syncs for the
+//   paths of the Dust that pays the fee, when a chain is not synced (Decision 8 of spec 00105); the unproved
 //   transaction of `--amount` base units of `--token` to `--to`, which must not be the wallet's own unshielded address
 //   (`Wallet.draftUnshielded`: the outputs chosen, each input signed, the fee from an intent of its own; a NIGHT
 //   transfer over the ledger's limit on the time to dismiss is refused here, before any proof); the node's genesis
-//   against the Dust state's; the Dust spend's proof, with the Rust library's prover, the proving material downloaded
+//   against the Dust state's; the Dust spends' proofs (one a chain that pays), with the Rust library's prover, the proving material downloaded
 //   from the folder `--material` through a local stand-in source and checked against the ledger's hashes; the ledger's
 //   check of the finished transaction (`checkWellFormed`); the node's verdict, asked without submitting; the check that
 //   the transfer is still within its time.
@@ -31,7 +32,7 @@
 //   nothing. The program never submits again on its own. Once the transfer is final, the wallet syncs again, every
 //   15 s for at most 5 minutes, until its next read shows the outputs spent in the block the node named, by one
 //   transaction (its index there goes in the record as `txIndex`), the change (if any) made by that transaction, and
-//   the Dust spend (the fee chain one step further, its last coin made at the transfer's declared time).
+//   the Dust spends (each chain that paid one step further, its last coin made at the transfer's declared time).
 // - The node's answers: the genesis and the verdict each within 20 s, as in the app's Send; the submission's first
 //   status within 30 s, and an outcome within 15 minutes of the submission.
 // - Exit status: 0 when what was asked is done (with `--submit`, the transfer finalized and seen in the wallet's next
@@ -66,6 +67,7 @@ import umbra.wallet.MaterialStore
 import umbra.wallet.MemoryStorage
 import umbra.wallet.NoSubmissionSocket
 import umbra.wallet.NodeConnection
+import umbra.wallet.NotSynced
 import umbra.wallet.OkHttpTopicSocket
 import umbra.wallet.Prover
 import umbra.wallet.ProvingState
@@ -274,6 +276,14 @@ private fun run(o: Options): Int = runBlocking {
             return@runBlocking 1
         }
         val request = TransferRequest(tokenType = umbra.client.Bytes.fromHex(token, length = 32), amount = amount, to = to)
+        // Every Dust chain the fee may take synced before the draft, as the app's step Paths (Decision 8 of spec 00105).
+        try {
+            val syncs = wallet.syncFor(null)
+            if (syncs > 0) say("$syncs sync(s) for the paths of the Dust the transfer uses")
+        } catch (e: NotSynced) {
+            say("the Dust this transfer uses could not be synced: ${e.message}; nothing was drafted")
+            return@runBlocking 1
+        }
         val sockets = ArrayList<NoSubmissionSocket>()
 
         // One answer of the node within `nodeAnswer`, on a connection whose socket refuses a submission's method.
@@ -304,10 +314,12 @@ private fun run(o: Options): Int = runBlocking {
                 try {
                     val r = drafted.review
                     val spent = drafted.outputKeys
-                    val chainBefore = feeChainSteps(r.feeChain.toLong())
+                    // Every chain that pays, each followed to its Dust spend (spec 00105, F1: a fee can take several).
+                    val feeChains = r.feeChains.map { it.chain.toLong() }
+                    val chainsBefore = feeChains.associateWith { feeChainSteps(it) }
                     say(
                         "drafted: $amount of $token to $to; ${spent.size} output(s) spent (${r.outputs.joinToString { it.value }}), " +
-                            "change ${r.change ?: "none"}, fee ${dustText(r.fee)} DUST from Dust chain ${r.feeChain} (${chainBefore ?: "?"} steps), " +
+                            "change ${r.change ?: "none"}, fee ${dustText(r.fee)} DUST from Dust chains ${feeChains.joinToString { "$it (${chainsBefore[it] ?: "?"} steps)" }}, " +
                             "good until ${isoString(milliseconds = r.goodUntil.toLong() * 1000)}, synced at ${r.syncedHeight}; ${drafted.size} bytes unproved",
                     )
                     for (key in spent) say("  spends $key")
@@ -336,7 +348,7 @@ private fun run(o: Options): Int = runBlocking {
                     val transaction = awaited(ended.proved)
                     proved = transaction
                     val hash = transactionHash(transaction)
-                    say("1 proof in ${"%.2f".format(ended.seconds ?: 0.0)} s with ${ended.threads} threads; ${transaction.size} bytes, hash $hash")
+                    say("${feeChains.size} proof(s) in ${"%.2f".format(ended.seconds ?: 0.0)} s with ${ended.threads} threads; ${transaction.size} bytes, hash $hash")
 
                     // 4. The ledger's check of the finished transaction, as the app's Send makes it.
                     val checkedAt = currentMilliseconds()
@@ -391,7 +403,7 @@ private fun run(o: Options): Int = runBlocking {
                     fun write(fields: Map<String, Any?>) = record.writeText("${JsonObject(fields.mapValues { (_, v) -> json(v) })}\n")
                     val base = linkedMapOf<String, Any?>(
                         "spec" to "00104 SC-003", "kind" to "unshielded", "from" to own, "to" to to, "token" to token, "amount" to amount,
-                        "outputs" to spent, "change" to r.change, "fee" to r.fee, "feeChain" to r.feeChain.toString(), "hash" to hash,
+                        "outputs" to spent, "change" to r.change, "fee" to r.fee, "feeChains" to r.feeChains.joinToString(",") { "${it.chain}" }, "hash" to hash,
                         "submittedAt" to isoString(milliseconds = currentMilliseconds()),
                     )
                     write(base + ("status" to "submitting"))
@@ -451,12 +463,16 @@ private fun run(o: Options): Int = runBlocking {
                         val txIndex = if (spentSeen) spentIn!!.second else null
                         // The change: made by that same transaction.
                         val changeSeen = r.change == null || (txIndex != null && rows.any { it.tokenType == token && it.value == r.change && it.height == block && it.txIndex == txIndex })
-                        // The Dust spend: the fee chain one step further, its last coin made at the transfer's declared time.
-                        val chainAfter = wallet.view().dust?.chains?.firstOrNull { it.index == r.feeChain.toLong() }
-                        val dustSeen = chainBefore != null && chainAfter != null && chainAfter.steps > chainBefore &&
-                            chainAfter.ctime == isoString(milliseconds = r.dustTime.toLong() * 1000)
+                        // The Dust spends: each chain that paid one step further, its last coin made at the transfer's declared time.
+                        val chainsAfter = feeChains.associateWith { index -> wallet.view().dust?.chains?.firstOrNull { it.index == index } }
+                        val dustSeen = feeChains.all { index ->
+                            val before = chainsBefore[index]
+                            val after = chainsAfter[index]
+                            before != null && after != null && after.steps > before && after.ctime == isoString(milliseconds = r.dustTime.toLong() * 1000)
+                        }
                         if (txIndex != null) seenIndex = txIndex
-                        say("next read: outputs spent ${if (spentSeen) "seen (block $block, transaction $txIndex)" else "not yet"}; change ${if (r.change == null) "none" else if (changeSeen) "seen" else "not yet"}; Dust spend ${if (dustSeen) "seen (chain ${r.feeChain}: $chainBefore → ${chainAfter!!.steps} steps)" else "not yet"}")
+                        val dustWords = feeChains.joinToString { "chain $it: ${chainsBefore[it]} → ${chainsAfter[it]?.steps} steps" }
+                        say("next read: outputs spent ${if (spentSeen) "seen (block $block, transaction $txIndex)" else "not yet"}; change ${if (r.change == null) "none" else if (changeSeen) "seen" else "not yet"}; Dust spends ${if (dustSeen) "seen ($dustWords)" else "not yet"}")
                         seen = spentSeen && changeSeen && dustSeen
                     }
                     write(result + mapOf("txIndex" to seenIndex, "seen" to if (seen) "outputs spent, change and Dust spend in the wallet's next read" else "not within ${toSeen.inWholeMinutes} minutes"))

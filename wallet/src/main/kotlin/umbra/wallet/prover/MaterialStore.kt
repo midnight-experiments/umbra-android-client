@@ -6,10 +6,10 @@
 // out of device backups, so a later launch downloads nothing.
 //
 // - **A download** fetches each file not held from `<source>/<name>`, writes it under a temporary name beside its
-//   place (`<name>.download`), checks the answer's status, the file's size and its SHA-256, and only then moves it into
-//   place and records where it came from (`origins.json`: the address, the size, the hash, when). A file missing at the
-//   source, cut short, of another size or with another hash is not kept, and the error names it. The files already held
-//   stay.
+//   place (`<name>.<UUID>.download`, one per download), checks the answer's status, the file's size and its SHA-256,
+//   and only then moves it into place and records where it came from (`origins.json`: the address, the size, the hash,
+//   when). A file missing at the source, cut short, of another size or with another hash is not kept, and the error
+//   names it. The files already held stay.
 // - **Before use** (`material()`), every file is read and its SHA-256 checked again; the Rust library's
 //   `ProvingMaterial` checks each against the ledger's hash once more. A file that is missing or fails names itself,
 //   and a file whose hash fails is deleted, so the next download fetches it again. Nothing is proved without all 12.
@@ -53,6 +53,7 @@ import java.security.MessageDigest
 import java.time.Instant
 import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
+import java.util.UUID
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -196,9 +197,9 @@ class MaterialStore(
     /** Downloads `file` from `url` under a temporary name beside its place, checks it, and moves it into place. */
     private suspend fun fetch(file: MaterialFileState, url: HttpUrl, received: (ULong) -> Unit) {
         val target = path(file.name)
-        val temporary = File(target.path + ".download")
+        // A name of its own: two downloads of one file do not share it (spec 00105, C4).
+        val temporary = File(target.path + ".${UUID.randomUUID()}.download")
         Files.createDirectories(target.absoluteFile.parentFile!!.toPath())
-        temporary.deleteRecursively()
         try {
             val request = Request.Builder().url(url).build()
             val status = try {

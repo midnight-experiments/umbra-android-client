@@ -240,7 +240,9 @@ class Prover(
             if (prove != null || hash != null || neededMemory != null) own[request.id] = Own(prove, hash, neededMemory)
         }
         tell(request)
-        queue.execute { run(request.id) }
+        // The queue holds the identifier alone: a request forgotten while it waits (`forget`) is not kept by it.
+        val id = request.id
+        queue.execute { run(id) }
         return request
     }
 
@@ -268,6 +270,24 @@ class Prover(
         if (ended != null) finish(id)
         changed?.let(::tell)
         server?.cancel()
+    }
+
+    /**
+     * Forgets every request (a Logout): an ended one at once, its proved bytes with it; a waiting one ends as cancelled
+     * and is forgotten, never proved; one proving is forgotten now and ends as cancelled when its proof does, its result
+     * discarded (at a proof server, its requests are cancelled now, as `cancel` does). Those waiting for a request are
+     * told it ended; `request` knows none of them any more.
+     */
+    fun forget() {
+        val waiting: List<ProvingRequest>
+        val proving: List<ProofServer>
+        lock.withLock {
+            waiting = requests.values.filter { it.state == ProvingState.waiting }.map { it.copy(state = ProvingState.cancelled) }
+            proving = requests.values.filter { it.state == ProvingState.proving }.mapNotNull { servers[it.id] }
+            requests.clear()
+        }
+        for (r in waiting) finish(r.id, given = r)
+        for (server in proving) server.cancel()
     }
 
     /** The request as it stands. */
@@ -385,9 +405,11 @@ class Prover(
                 Result.failure(e)
             }
         }
-        // The outcome, and whether a cancellation came while proving, read and written at once.
+        // The outcome, and whether a cancellation came while proving, read and written at once. A request forgotten
+        // meanwhile (`forget`) ends as cancelled and is not held again.
         val ended = lock.withLock {
-            r = r.copy(cancelling = requests[id]?.cancelling ?: false)
+            val forgotten = requests[id] == null
+            r = r.copy(cancelling = forgotten || (requests[id]?.cancelling ?: false))
             r = when {
                 r.cancelling -> r.copy(state = ProvingState.cancelled)
                 proved != null && hashed != null && hashed.isSuccess ->
@@ -396,11 +418,11 @@ class Prover(
                 proved == null -> r.copy(state = ProvingState.failed, error = reason(result.exceptionOrNull()!!))
                 else -> r.copy(state = ProvingState.failed, error = reason(WalletError("the proved transaction's hash was not read")))
             }
-            requests[id] = r
+            if (!forgotten) requests[id] = r
             r
         }
         tell(ended)
-        finish(id)
+        finish(id, given = ended)
     }
 
     /**
@@ -420,8 +442,8 @@ class Prover(
         return moved
     }
 
-    /** The request has ended: its transaction cleared and dropped, its waiters told. */
-    private fun finish(id: UUID) {
+    /** The request has ended: its transaction cleared and dropped, its waiters told (as `given`, or as it is held). */
+    private fun finish(id: UUID, given: ProvingRequest? = null) {
         val transaction: UnprovedTransaction?
         val waiting: List<CompletableDeferred<ProvingRequest?>>
         val ended: ProvingRequest?
@@ -430,7 +452,7 @@ class Prover(
             servers.remove(id)
             own.remove(id)
             waiting = waiters.remove(id) ?: emptyList()
-            ended = requests[id]
+            ended = given ?: requests[id]
         }
         transaction?.clear()
         for (w in waiting) w.complete(ended)

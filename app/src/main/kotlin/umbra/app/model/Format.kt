@@ -1,13 +1,15 @@
 // How the screens write numbers, amounts, sizes and times, as the web wallet's page writes them (`src/ui/main.ts`,
-// "formatting"): thousands with commas, a token's amount from its base units with at most 8 decimals, bytes in B, kB
-// or MB (and in kilobytes alone, for the status), milliseconds or seconds. Amounts are decimal strings, because a Dust
-// balance in specks passes 2^64; the arithmetic on them (sum, compare, difference) is done on their digits.
+// "formatting"): thousands with commas, a token's amount from its base units with at most 8 decimals (every one on a
+// payment's review; `formatUnits` in the library), bytes in B, kB or MB (and in kilobytes alone, for the status),
+// milliseconds or seconds. Amounts are decimal strings, because a Dust balance in specks passes 2^64; the arithmetic on
+// them (sum, compare, difference) is done on their digits.
 //
 // Ported from the iOS wallet's App/UmbraWalletApp/Model/Format.swift.
 
 package umbra.app
 
 import umbra.wallet.amountUnits
+import umbra.wallet.formatUnits
 import umbra.wallet.nightTokenType
 import java.math.BigDecimal
 import java.math.RoundingMode
@@ -62,14 +64,10 @@ fun trimmedDigits(value: String): String = value.dropWhile { it == '0' }.ifEmpty
  * A balance in base units as an amount: the whole part with commas, and the fraction without its trailing zeros, at
  * most 8 of its digits.
  */
-fun units(value: String, decimals: Int): String {
-    val digits = trimmedDigits(value)
-    if (decimals == 0) return grouped(digits)
-    val padded = "0".repeat(maxOf(0, decimals + 1 - digits.length)) + digits
-    val whole = grouped(trimmedDigits(padded.dropLast(decimals)))
-    val fraction = padded.takeLast(decimals).trimEnd('0')
-    return if (fraction.isEmpty()) whole else "$whole.${fraction.take(8)}"
-}
+fun units(value: String, decimals: Int): String = formatUnits(value, decimals, maxFraction = 8)
+
+/** An amount of a payment's review: as `units`, with every decimal. */
+fun reviewUnits(value: String, decimals: Int): String = formatUnits(value, decimals)
 
 /** A balance in base units as a decimal amount, every digit kept and no separators: what a form field takes. */
 fun exactUnits(value: String, decimals: Int): String {

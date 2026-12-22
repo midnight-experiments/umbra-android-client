@@ -19,6 +19,9 @@
 //    to `generation-paths` for the groups of the chains' generation records, each slot checked against the leaf the
 //    wallet hashes from its own record and key, each path against T's root.
 //
+// In the sync a spend runs for the Dust that pays its fee (`UpdateHow.allPaths`, Decision 8 of spec 00105), each of the
+// three is as many padded calls as what it reads takes.
+//
 // The three calls are sent at every private read, whatever the wallet found, so their number and time say nothing of
 // it. A module whose files a topic message brought to T skips 1 and 2, and reads as of T, for a private read, the group
 // roots and the spend file's bytes, which a message does not carry (its spend entries are held in memory only). No
@@ -153,6 +156,33 @@ data class DustChain(
         byteListsHash(commitmentPath), byteListsHash(generationPath), sentIn,
     ).hashCode()
 }
+
+/**
+ * A change-log entry of one of the wallet's Night records: the record takes the Night's spent time, and the chain's
+ * generation path is dropped. The path was read for the record before; its leaf is another now, so the path no longer
+ * leads to the generation tree's root, and the chain counts as not synced until a sync reads its path again (Decision 8
+ * of spec 00105). Both the sync's scan and the topic's messages apply the change log through this.
+ */
+internal fun changeRecord(chain: DustChain, spentTime: ULong?): DustChain = changeRecord(chain, to = withSpentTime(chain.record, spentTime = spentTime))
+
+/** `changeRecord` with the changed record already made (`withSpentTime`). */
+internal fun changeRecord(chain: DustChain, to: ByteArray): DustChain = chain.copy(record = to, generationPath = null, generationPathHeight = null)
+
+/**
+ * Why a chain the wallet would pay a fee with is not synced at the height of its last Dust sync, or null when it is: its
+ * last coin checked (no later coin waiting for its path), the last coin's commitment path and the Night record's
+ * generation path both read at that height. A spend syncs such a chain before its draft (Decision 8 of spec 00105).
+ */
+fun chainNotSynced(chain: DustChain, height: Long): String? {
+    if (chain.status == DustChainStatus.waiting) return "a later coin of the chain waits for its path"
+    if (chain.status == DustChainStatus.notCheckable) return "a later coin of the chain lies past the tree the sync read"
+    if (chain.commitmentPath == null || chain.commitmentPathHeight != height) return "its last coin has no path at the sync's height"
+    if (chain.generationPath == null || chain.generationPathHeight != height) return "its Night record has no generation path at the sync's height"
+    return null
+}
+
+/** The calls a group table (`paths`, `generation-paths`) takes at a sync: one, or in a spend's sync as many as its groups take. */
+private fun callsOf(how: UpdateHow): Long = if (how.allPaths) Long.MAX_VALUE else 1
 
 /** A map index that matched the wallet's key and is not settled yet. */
 @Serializable
@@ -363,8 +393,14 @@ data class DustSummary(
     val pending: Long,
     val first: Boolean,
 ) {
-    /** The same summary with the candidates found over a whole sync or update, its passes added. */
-    internal fun over(candidates: Long): DustSummary = copy(newCandidates = candidates)
+    /**
+     * The same summary with the candidates found over a whole sync or update, its passes added, and the chains an
+     * `earlier` private read of the run added and moved (spec 00105, B3).
+     */
+    internal fun over(candidates: Long, earlier: DustSummary? = null): DustSummary = copy(
+        newCandidates = candidates, newChains = newChains + (earlier?.newChains ?: 0L), moved = moved + (earlier?.moved ?: 0L),
+        first = earlier?.first ?: first,
+    )
 }
 
 /** The wallet's Dust half: what it holds, kept in storage between sessions. */
@@ -499,12 +535,14 @@ class DustWallet internal constructor(
         val hashes: List<RunningHash>,
         val memo: UpperMemo?,
         val written: Map<String, String>,
+        /** Kept with the rest: a pass that fails goes back to the height a chain waits from (spec 00105, B6). */
+        val toCheckSince: Long?,
     )
 
     internal fun snapshot(): Snapshot = Snapshot(
         state = state, map = map, roots = roots, generationRoots = generationRoots, spendsFile = spendsFile, spendsFileStart = spendsFileStart,
         spendsFileEntries = spendsFileEntries, spendsFileVersion = spendsFileVersion, spends = spends.copy(), masks = masks,
-        hashes = listOf(mapHash.copy(), rootsHash.copy(), spendsHash.copy()), memo = memoHeld, written = written,
+        hashes = listOf(mapHash.copy(), rootsHash.copy(), spendsHash.copy()), memo = memoHeld, written = written, toCheckSince = toCheckSince,
     )
 
     internal fun restore(s: Snapshot) {
@@ -523,6 +561,7 @@ class DustWallet internal constructor(
         spendsHash = s.hashes[2].copy()
         memoHeld = s.memo
         written = s.written
+        toCheckSince = s.toCheckSince
     }
 
     /**
@@ -591,6 +630,14 @@ class DustWallet internal constructor(
         if (state.genesis.isEmpty()) return
         writeFiles(withGenerationRoots = false)
         writeState()
+    }
+
+    /**
+     * A file read whole again in place of the copy: the next save writes it, though its length may be the copy's (spec
+     * 00105, B7).
+     */
+    internal fun replaced(name: String) {
+        written = written - name
     }
 
     private fun writeFiles(withGenerationRoots: Boolean) {
@@ -876,6 +923,23 @@ internal fun chainEnd(root: Reached, leaves: Long): Pair<Reached, DustChainStatu
     return Pair(at, status)
 }
 
+/**
+ * A chain's step to where its check ends (`at`, `status`, from `chainEnd`), given the path of `at`'s commitment at
+ * `height`, null when it failed its check. The chain moves on only when that path leads to the root; else it stays where
+ * it was and waits for the next sync (spec 00105, B2). The chain after the step, and whether it moved.
+ */
+internal fun stepChain(chain: DustChain, at: Reached, status: DustChainStatus, path: List<ByteArray>?, height: Long): Pair<DustChain, Boolean> {
+    if (at.depth > 0 && path == null) return Pair(chain.copy(status = DustChainStatus.waiting), false)
+    var next = chain
+    if (at.depth > 0) {
+        // The path held is the coin's before: a fee waits for this coin's own.
+        next = next.copy(sentIn = null, commitmentPath = null, commitmentPathHeight = null)
+    }
+    next = next.copy(last = at.coin, steps = next.steps + at.depth, status = status)
+    if (path != null) next = next.copy(commitmentPathHeight = height, commitmentPath = path)
+    return Pair(next, at.depth > 0)
+}
+
 // The sync.
 
 /**
@@ -1014,6 +1078,7 @@ private suspend fun dustPrivate(
                 Pair(rootsRead.await(), spendsRead.await())
             }
             apply(roots, to = wallet.roots).let { (bytes, hash) -> wallet.roots = bytes; wallet.rootsHash = hash }
+            if (roots.kind == TailRead.Kind.replace) wallet.replaced("roots")
             if (spends != null) wallet.apply(spends)
             wallet.state = wallet.state.copy(readAt = target)
             val spendsCheck = if (spends != null) Pair(spends.checked, spends.word) else Pair(false, "spends: nothing new")
@@ -1058,11 +1123,13 @@ private suspend fun dustPrivate(
         note("${plural(parts.size, "block")} at height ${manifest.height}")
     }
 
-    // The candidates' first-coin records, in the call to `first-coins` at T.
+    // The candidates' first-coin records, in the call to `first-coins` at T (in a spend's sync, as many calls as they
+    // take: a candidate is a chain that may pay).
     val candidateRecords = meter.phase("dust · read first coins") { note ->
         val read = readRecords(
             client, manifest, masks = wallet.masks, name = "first-coins", keys = wallet.state.candidates.map { it.index },
-            recordBytes = firstCoinRecordBytes.toLong(), options = ReadOptions(padding = options.padding, maxCalls = options.maxCalls),
+            recordBytes = firstCoinRecordBytes.toLong(),
+            options = ReadOptions(padding = options.padding, maxCalls = if (how.allPaths) Long.MAX_VALUE else options.maxCalls),
         )
         // Records read by PIR at this height are current: the change log counts from this manifest on.
         if (wallet.state.changesHeld == null) wallet.state = wallet.state.copy(changesHeld = manifest.names["first-coins-changes"]!!.entries!!)
@@ -1106,7 +1173,8 @@ private suspend fun dustPrivate(
     var newChains = 0L
     meter.phase("dust · check chains") { note ->
         val pathsEntry = manifest.names["paths"]!!
-        val room = manifest.profile.requestsPerTable(tables = pathsEntry.tables!!)
+        // In a spend's sync (`allPaths`), every coin reached, in as many calls as their groups take.
+        val room = if (how.allPaths) Long.MAX_VALUE else manifest.profile.requestsPerTable(tables = pathsEntry.tables!!)
         // Chains that waited at the last sync are taken first.
         fun waited(w: Walked): Boolean = w.chain?.let { wallet.state.chains[it].status == DustChainStatus.waiting } ?: false
         val waiting = walked.filter { waited(it) }
@@ -1115,10 +1183,10 @@ private suspend fun dustPrivate(
             val p = manifest.pathOf("paths", position = position)
             GroupPlace(group = p.group, table = p.place.table, row = p.place.row)
         }
-        // One call a sync, whatever the chains did: what does not fit waits for the next sync.
+        // One call a sync, whatever the chains did: what does not fit waits for the next sync (but in a spend's sync).
         val read = readRecords(
             client, manifest, masks = wallet.masks, name = "paths", keys = groups, recordBytes = (groupSize * nodeBytes).toLong(),
-            options = ReadOptions(padding = options.padding, maxCalls = 1),
+            options = ReadOptions(padding = options.padding, maxCalls = callsOf(how)),
         )
         for (coin in inCall) {
             val record = read.records[coin.coin.mtIndex / groupSize]
@@ -1155,16 +1223,9 @@ private suspend fun dustPrivate(
                 ctx.log("dust commitment path of position ${at.coin.mtIndex}: ${errorMessage(error)}")
             }
             if (w.chain != null) {
-                val c = w.chain
-                var chain = chains[c]
-                if (at.depth > 0) {
-                    moved += 1
-                    // The path held is the coin's before: a fee waits for this coin's own.
-                    chain = chain.copy(sentIn = null, commitmentPath = null, commitmentPathHeight = null)
-                }
-                chain = chain.copy(last = at.coin, steps = chain.steps + at.depth, status = status)
-                if (pathHeight != null) chain = chain.copy(commitmentPathHeight = pathHeight, commitmentPath = siblings)
-                chains[c] = chain
+                val (chain, didMove) = stepChain(chains[w.chain], at = at, status = status, path = siblings, height = manifest.height)
+                chains[w.chain] = chain
+                if (didMove) moved += 1
             } else if (pathHeight != null && w.candidate != null) {
                 // A candidate is the wallet's once its first coin's commitment is the tree's, on a path to the manifest's root.
                 chains.add(
@@ -1190,11 +1251,12 @@ private suspend fun dustPrivate(
         )
     }
 
-    // One padded call to `generation-paths`: the groups of the chains' generation records.
+    // One padded call to `generation-paths`: the groups of the chains' generation records (in a spend's sync, as many
+    // calls as they take).
     meter.phase("dust · generation paths") { note ->
         val entry = manifest.names["generation-paths"]!!
         val size = manifest.names["first-coins"]!!.entries!!
-        val room = manifest.profile.requestsPerTable(tables = entry.tables!!)
+        val room = if (how.allPaths) Long.MAX_VALUE else manifest.profile.requestsPerTable(tables = entry.tables!!)
         val taken = HashMap<Long, Set<Long>>()
         val groups = ArrayList<Long>()
         for (chain in wallet.state.chains) {
@@ -1207,7 +1269,7 @@ private suspend fun dustPrivate(
         }
         val read = readRecords(
             client, manifest, masks = wallet.masks, name = "generation-paths", keys = groups.toList(), recordBytes = (groupSize * nodeBytes).toLong(),
-            options = ReadOptions(padding = options.padding, maxCalls = 1),
+            options = ReadOptions(padding = options.padding, maxCalls = callsOf(how)),
         )
         val roots = GroupRoots(size = size, closedRoots = wallet.generationRoots, openRoot = Bytes.fromHex(entry.openRoot!!, length = 32))
         val expectedRoot = Bytes.fromHex(entry.root!!, length = 32)
@@ -1341,6 +1403,7 @@ internal suspend fun dustFiles(ctx: SyncContext, wallet: DustWallet, target: Lon
         apply(map, to = wallet.map).let { (bytes, hash) -> wallet.map = bytes; wallet.mapHash = hash }
         if (spends != null) wallet.apply(spends)
         apply(roots, to = wallet.roots).let { (bytes, hash) -> wallet.roots = bytes; wallet.rootsHash = hash }
+        for ((name, read) in listOf("map" to map, "roots" to roots)) if (read.kind == TailRead.Kind.replace) wallet.replaced(name)
         // A map read whole again is scanned again from its start.
         if (map.kind == TailRead.Kind.replace) wallet.state = wallet.state.copy(scanned = wallet.state.start.firstCoins)
         val spendsCheck = if (spends != null) Pair(spends.checked, spends.word) else Pair(false, "spends: nothing new")
@@ -1367,7 +1430,7 @@ internal fun applyChanges(ctx: SyncContext, wallet: DustWallet, changes: ByteArr
     val chains = wallet.state.chains.toMutableList()
     for (change in mine) {
         val i = chains.indexOfFirst { it.index == change.index }
-        chains[i] = chains[i].copy(record = withSpentTime(chains[i].record, spentTime = change.spentTime))
+        chains[i] = changeRecord(chains[i], spentTime = change.spentTime)
     }
     wallet.state = wallet.state.copy(chains = chains.toList(), changesHeld = held + changes.size / firstCoinChangeBytes)
     ctx.log("dust change log: ${changes.size / firstCoinChangeBytes} entries applied, ${plural(mine.size, "change")} to the wallet's Night records")

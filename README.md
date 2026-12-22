@@ -5,6 +5,8 @@ UmbraDB PIR Wallet for Android: a wallet for Midnight that syncs its shielded to
 the device. It is the iOS wallet ([umbra-ios-client](https://github.com/midnight-experiments/umbra-ios-client) at
 `70365fb`) ported to Kotlin and Jetpack Compose, over the same Rust library.
 
+<img src="docs/wallet.png" width="300" alt="The Wallet screen of a synced Preprod test wallet: the bar of Wallet, Receive, Send, Details and Config, the Dust total, the shielded and unshielded tokens, the height at the top right">
+
 - **Private sync**: the server never learns which coins are the wallet's.
 - **Keys under the Android Keystore**: the wallet's words are kept encrypted with a key of the Android Keystore, and
   never sent.

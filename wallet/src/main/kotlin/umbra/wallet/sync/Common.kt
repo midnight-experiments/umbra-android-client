@@ -88,9 +88,10 @@ data class UpdateHow(
 )
 
 /**
- * The target height T is no longer served as the update needs it: it left the server's window (`410 height-gone`), or a
- * file's bytes of T are gone (`410 file-changed`: `spends` or `generation-paths` rewritten since). The update starts
- * again at a newer T for both modules, every file read as of it.
+ * The target height T is no longer served as the update needs it: it left the server's window (`410 height-gone`), a
+ * file's bytes of T are gone (`410 file-changed`: `spends` or `generation-paths` rewritten since), or the server has no
+ * room to prepare T's tables again (`503 height-busy`). The update starts again at a newer T for both modules, every
+ * file read as of it.
  */
 class TargetGone(
     val target: Long,
@@ -107,7 +108,9 @@ class TargetGone(
 
 /**
  * Whether an error of a read as of `target` means T is no longer served (`TargetGone`): a `410` other than a new chain or
- * era (`height-gone`, `file-changed`), or a file's bytes of T that changed between two answers (`412`).
+ * era (`height-gone`, `file-changed`), a `503 height-busy` (an older height whose tables the server has no room to
+ * prepare again, which the latest never needs), or a file's bytes of T that changed between two answers (`412`). Not a
+ * `503 server-busy`, which holds at every height.
  */
 fun targetGone(error: Throwable, target: Long): TargetGone? {
     if (error is TargetGone) return error
@@ -118,7 +121,7 @@ fun targetGone(error: Throwable, target: Long): TargetGone? {
     val refusal = error as? RouteAnswerError.refusal ?: return null
     val code = refusal.code
     if (code == "chain-changed" || code == "era-changed" || code == "height-ahead" || code == "not-ready") return null
-    if (!(refusal.status == 410 || code == "height-gone" || code == "file-changed")) return null
+    if (!(refusal.status == 410 || code == "height-gone" || code == "file-changed" || code == "height-busy")) return null
     return TargetGone(target = target, latest = refusal.latest, message = "height $target: ${refusal.status} $code: ${refusal.message}")
 }
 

@@ -25,6 +25,10 @@ its buttons clicked through the WebView's JavaScript; `scripts/dapp-tests.sh` bu
 stand-in page, node and material on `127.0.0.1`, reverses their ports to the emulator (`adb reverse`), runs the tests and
 removes the reverses. They start the app from nothing (its wallet, settings and material deleted on that emulator).
 
+`BusyTests` has the stand-in server of `PathsWorld.kt` refuse PIR calls: `503 server-busy`, the same bytes sent again at
+the same height until answered, or ended after 11 refusals with one error that names it; `503 height-busy`, the sync
+moved to the latest height.
+
 `ProofServerTests` holds the requests to a stand-in proof server to the web wallet's, body by body
 (`proof-server-requests.mjs` makes them with the web wallet's ledger package), and `ProofServerDappTests` a dApp
 circuit's `/check` and `/prove` with the example dApp counter's bodies; `ProofServerLiveTests` proves the test

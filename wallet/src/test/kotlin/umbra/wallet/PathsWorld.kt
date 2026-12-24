@@ -22,6 +22,7 @@ import umbra.client.Manifest
 import umbra.client.MasksFile
 import umbra.client.NameEntry
 import umbra.client.Profile
+import umbra.client.RouteRefusalCode
 import umbra.client.SyncModule
 import umbra.client.Unsigned128
 import umbra.client.Vectors
@@ -195,6 +196,7 @@ class PathsWorld(shape: Shape) : HTTPTransport {
     private val snapshots = HashMap<Int, Snapshot>()
     private val queriesNow = ArrayList<Query>()
     private var failingNow: ((String, String) -> Boolean)? = null
+    private var busyNow: ((String, String, Int) -> RouteRefusalCode?)? = null
     private var wrongNow: ((String, String) -> Boolean)? = null
     private var dustGoneNow = false
     private var moveOnNow: Pair<String, Int>? = null
@@ -228,6 +230,14 @@ class PathsWorld(shape: Shape) : HTTPTransport {
     var failing: ((String, String) -> Boolean)?
         get() = lock.withLock { failingNow }
         set(value) = lock.withLock { failingNow = value }
+
+    /**
+     * Calls refused `503` with the code this gives for the area, the name and the height, `server-busy` or `height-busy`,
+     * and a `Retry-After` of 10 ms.
+     */
+    var busy: ((String, String, Int) -> RouteRefusalCode?)?
+        get() = lock.withLock { busyNow }
+        set(value) = lock.withLock { busyNow = value }
 
     /** Calls answered with cells of zeros (records that fail their check) while this says so. */
     var wrong: ((String, String) -> Boolean)?
@@ -515,6 +525,14 @@ class PathsWorld(shape: Shape) : HTTPTransport {
         val body = request.body ?: ByteArray(0)
         val per = Profile.ipirSp1.requestBytes(rows = rows).toInt()
         val requests = body.size / per
+        val code = busyNow?.invoke(area, name, h)
+        if (code != null) {
+            queriesNow.add(Query(area, h.toLong(), name, requests, 503))
+            return json(
+                503, """{"code":"${code.rawValue}","message":"the stand-in is busy","latest":$heightNow,"manifest":"/$area/$heightNow/manifest"}""",
+                mapOf("x-umbra-height" to "$heightNow", "retry-after" to "0.01"),
+            )
+        }
         if (failingNow?.invoke(area, name) == true) {
             queriesNow.add(Query(area, h.toLong(), name, requests, 500))
             return json(500, """{"code":"internal","message":"the stand-in fails this call"}""", named)

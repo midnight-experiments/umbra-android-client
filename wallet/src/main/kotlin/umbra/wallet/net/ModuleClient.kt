@@ -2,8 +2,8 @@
 // height by their tails (`Range: bytes=<held>-`, no precondition) or by closed ranges, the server's height (the latest
 // file route's answer to a range no file reaches), the masks route and the query route, with the refusals each gives;
 // and the core's ledger parameters route. A read as of a height the server has not reached (`409 height-ahead`) is
-// asked again until it is served. Every request is counted by the meter. Ported from the web wallet's `src/net/http.ts`,
-// over OkHttp.
+// asked again until it is served, and a call the server has no room for (`503 server-busy`) is sent again a bounded
+// number of times. Every request is counted by the meter. Ported from the web wallet's `src/net/http.ts`, over OkHttp.
 //
 // No request carries a key, a position or an index: a route names a module, a height, a name, a table and a block, and
 // a file read names a byte range that depends on the files held alone.
@@ -48,8 +48,10 @@ import java.io.IOException
 import java.net.MalformedURLException
 import java.net.URI
 import java.net.URISyntaxException
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resumeWithException
+import kotlin.random.Random
 import kotlin.time.Duration.Companion.nanoseconds
 
 /** One HTTP request as the wallet sends it. */
@@ -198,6 +200,20 @@ class TargetAhead(
 }
 
 /**
+ * A call the server refused `503 server-busy` every time it was sent: once, then `busyRetries` times more. No other
+ * height would be answered sooner, so nothing is read again for it: the update ends with it.
+ */
+class ServerBusy(
+    /** What was asked: "a call to commitments". */
+    val what: String,
+    val refusals: Int,
+) : Exception() {
+    val description: String get() = "the server is busy: it refused $what $refusals times (503 server-busy); try again later"
+    override val message: String get() = description
+    override fun toString(): String = description
+}
+
+/**
  * What a tail read brought: the file's bytes from the byte it began at to the file's end, as the last answer gives
  * it, the file's size, and the last answer's `ETag` (the file's, at that size). Equal by value, its bytes compared.
  */
@@ -231,6 +247,7 @@ fun describeError(error: Throwable): String = when (error) {
     is RouteAnswerError -> if (error is RouteAnswerError.refusal) "Refusal: ${error.description}" else "ServerError: ${error.description}"
     is MovedOn -> "MovedOn: ${error.description}"
     is FileShorterThanHeld -> "FileShorterThanHeld: ${error.description}"
+    is ServerBusy -> "ServerBusy: ${error.description}"
     is SyncRestart -> "Restart: ${error.message}"
     is WalletError -> "Error: ${error.message}"
     is IOException -> "NetworkError: ${error.message ?: "no description"} (${error.javaClass.simpleName})"
@@ -247,6 +264,16 @@ fun describeError(error: Throwable): String = when (error) {
  */
 internal val heightAheadSteps: List<Double> = listOf(1.0, 2.0, 4.0, 8.0, 10.0)
 
+/** The times a call refused `503 server-busy` is sent again: 20 to 40 seconds of waits at the server's 2 seconds. */
+internal const val busyRetries = 10
+
+/**
+ * The wait before a call refused `503 server-busy` is sent again, in seconds: the answer's `Retry-After` (2 without one,
+ * 10 at most) and up to as much again at random, so wallets refused at one moment do not all come back at one.
+ */
+internal fun busyWait(retryAfterSeconds: Double?, random: Double = Random.nextDouble()): Double =
+    minOf(10.0, retryAfterSeconds ?: 2.0) * (1 + random)
+
 /** The requests to one sync module. */
 class ModuleClient internal constructor(
     base: String,
@@ -260,7 +287,7 @@ class ModuleClient internal constructor(
      * gave, or the files' own); else such a `409` throws `TargetAhead` at once.
      */
     private val waitsBeyondCommitted: Boolean = true,
-    /** Told of each such wait, for the sync's log. */
+    /** Told of each such wait, and of each wait of a call refused `503 server-busy`, for the sync's log. */
     private val onWait: ((String) -> Unit)? = null,
     /** The PIR clients of the tables this module's calls read (the Rust library's; a test's stand-in). */
     internal val pirTables: PirTables,
@@ -583,11 +610,28 @@ class ModuleClient internal constructor(
         what = "masks of $name $table/$block",
     )
 
-    /** A call to a name's tables at a height: the body is the requests, the answer one answer a request. */
-    suspend fun query(height: Long, name: String, genesis: String, body: ByteArray, counts: String?): ByteArray = bytes(
-        "POST", ModuleRoutes.query(module, height = height, name = name, genesis = genesis, counts = counts),
-        headers = mapOf("Content-Type" to octetStream), body = body, ok = listOf(200), what = "a call to $name",
-    )
+    /**
+     * A call to a name's tables at a height: the body is the requests, the answer one answer a request. A call refused
+     * `503 server-busy` (the server is making as many answers as it takes at a time) was not answered at all: the same
+     * bytes are sent again at the same height after `busyWait`, `busyRetries` times at most, then `ServerBusy` is thrown.
+     */
+    suspend fun query(height: Long, name: String, genesis: String, body: ByteArray, counts: String?): ByteArray {
+        val path = ModuleRoutes.query(module, height = height, name = name, genesis = genesis, counts = counts)
+        val what = "a call to $name"
+        var refusals = 0
+        while (true) {
+            try {
+                return bytes("POST", path, headers = mapOf("Content-Type" to octetStream), body = body, ok = listOf(200), what = what)
+            } catch (error: RouteAnswerError.refusal) {
+                if (error.refusalCode != RouteRefusalCode.serverBusy) throw error
+                refusals += 1
+                if (refusals > busyRetries) throw ServerBusy(what = what, refusals = refusals)
+                val wait = busyWait(error.retryAfterSeconds)
+                onWait?.invoke("$what: 503 server-busy; sent again in ${String.format(Locale.ROOT, "%.1f", wait)} s")
+                delay((wait * 1_000_000_000).toLong().nanoseconds)
+            }
+        }
+    }
 
     /** The core's ledger parameters route (`common/parameters.md`), as JSON. */
     suspend fun parameters(): JSONValue {

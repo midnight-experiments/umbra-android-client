@@ -43,6 +43,12 @@ const val unshieldedModule = "mod-unshielded"
 /** The area the module's routes and topic are served under: `/unshielded/…`, `unshielded.changes`. */
 const val unshieldedArea = "unshielded"
 
+/**
+ * The most rows the server gives in a page. A read of a whole list asks for it: a request with no limit gets a short
+ * page.
+ */
+const val unshieldedPageLimit = 1_000L
+
 /** The topic of each block's changes, filtered by address. */
 const val unshieldedTopic = "unshielded.changes"
 

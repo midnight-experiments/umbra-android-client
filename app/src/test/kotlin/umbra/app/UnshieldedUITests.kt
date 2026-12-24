@@ -289,8 +289,8 @@ class UnshieldedUITests : WalletUITest() {
         // The phrase's unshielded address, and what the stand-in received of it before (other tests open this wallet too).
         val address = publicPhraseUnshieldedAddress
         val subscription = """{"type":"subscribe","topics":{"unshielded.changes":{"address":["$address"]}}}"""
-        val outputs = "^/unshielded/outputs\\?address=$address(&cursor=[^&]+)?$"
-        val changes = "^/unshielded/changes\\?address=$address&since=[0-9]+(&cursor=[^&]+)?$"
+        val outputs = "^/unshielded/outputs\\?address=$address(&cursor=[^&]+)?&limit=1000$"
+        val changes = "^/unshielded/changes\\?address=$address&since=[0-9]+(&cursor=[^&]+)?&limit=1000$"
         val outputsBefore = received(match = outputs)
         val changesBefore = received(match = changes)
         val subscribedBefore = frames(subscription)

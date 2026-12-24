@@ -14,6 +14,8 @@
 // | 5 | 409 | `height-ahead` | `unavailable` | `Retry-After` | The height is above the latest |
 // | 6 | 404 | `not-found` | `not-found` | | A name, table or block the module does not serve at that height |
 // | 7 | 400 | `bad-call` | `invalid-argument` | | Counts or a body that are not a call at that height |
+// | 8 | 503 | `server-busy` | `unavailable` | `Retry-After` | A call at any height, while the server makes as many answers as it takes at a time |
+// | 9 | 503 | `height-busy` | `unavailable` | `Retry-After` | A call at an older height whose tables must be prepared again, while the server prepares as many as it does at a time |
 //
 // `not-found` is answered in the core's own envelope `{ "error": { "code", "message" } }`, so its refusal has no body.
 // Ported from the iOS wallet's `Sources/UmbraClient/Tables/Refusals.swift`.
@@ -31,6 +33,8 @@ enum class RouteRefusalCode(val rawValue: String) {
     heightAhead("height-ahead"),
     notFound("not-found"),
     badCall("bad-call"),
+    serverBusy("server-busy"),
+    heightBusy("height-busy"),
     ;
 
     companion object {
@@ -77,6 +81,8 @@ val routeRefusals: List<RouteRefusalRule> = listOf(
     RouteRefusalRule(code = RouteRefusalCode.heightAhead, status = 409, kind = RouteRefusalKind.unavailable, header = "retry-after", body = true),
     RouteRefusalRule(code = RouteRefusalCode.notFound, status = 404, kind = RouteRefusalKind.notFound, header = null, body = false),
     RouteRefusalRule(code = RouteRefusalCode.badCall, status = 400, kind = RouteRefusalKind.invalidArgument, header = null, body = true),
+    RouteRefusalRule(code = RouteRefusalCode.serverBusy, status = 503, kind = RouteRefusalKind.unavailable, header = "retry-after", body = true),
+    RouteRefusalRule(code = RouteRefusalCode.heightBusy, status = 503, kind = RouteRefusalKind.unavailable, header = "retry-after", body = true),
 )
 
 /** The rule of a refusal's code. */

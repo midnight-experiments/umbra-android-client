@@ -11,7 +11,8 @@ A sync reads every file at one block height T. The server answers three kinds of
   commitments file with the wallet's key finds its coins, the nullifier file shows which are spent, the Dust spend file
   shows where each Dust chain goes. None of this sends anything of the wallet.
 - **PIR calls** for the records the wallet needs (its coins, their Merkle paths, its Dust records): each call holds
-  encrypted requests the server cannot read, the wallet's own padded with dummies to a count Config sets.
+  encrypted requests the server cannot read, the wallet's own padded with dummies to a count Config sets. A call the
+  server is too busy to answer (`503 server-busy`) is sent again with the same bytes, which tells it nothing more.
 - **The WebSocket** of new heights, the same two topics for every wallet.
 
 What the server learns from the private sync: the address and times of the requests, the heights read, how far into

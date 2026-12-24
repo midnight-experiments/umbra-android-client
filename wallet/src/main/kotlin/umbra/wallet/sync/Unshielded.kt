@@ -360,11 +360,11 @@ internal fun unshieldedConflict(`in`: List<UnshieldedRow>, after: List<Unshielde
 private class EveryPage(val height: Long, val hash: String, val rows: List<UnshieldedRow>, val pages: Long)
 
 /**
- * Every page of a pass, from the first to the one with no cursor: each of the first page's height and hash, with no row
- * created or spent above it.
+ * Every page of a pass, from the first to the one with no cursor, each asked for at the longest the server gives: each
+ * of the first page's height and hash, with no row created or spent above it.
  */
-private suspend fun everyPage(page: suspend (String?) -> UnshieldedPage): EveryPage {
-    val first = page(null)
+private suspend fun everyPage(page: suspend (String?, Long) -> UnshieldedPage): EveryPage {
+    val first = page(null, unshieldedPageLimit)
     val rows = ArrayList(first.outputs)
     val seen = HashSet<String>()
     var pages = 1L
@@ -372,7 +372,7 @@ private suspend fun everyPage(page: suspend (String?) -> UnshieldedPage): EveryP
     while (cursor != null) {
         val next: String = cursor
         if (!seen.add(next)) throw UnshieldedPagesDoNotEnd()
-        val answer = page(next)
+        val answer = page(next, unshieldedPageLimit)
         // The cursor carries the first page's height: every later page is read at it and states it.
         if (answer.height != first.height || answer.hash != first.hash) {
             throw UnshieldedPassInvalid(reason = "page ${pages + 1} is of height ${answer.height}, the first of height ${first.height}")
@@ -402,7 +402,7 @@ internal suspend fun readUnshielded(client: UnshieldedClient, wallet: Unshielded
     val before = wallet.state
     val since = wallet.state.height
     if (since != null) {
-        val got = everyPage { client.changes(address = address, since = since, cursor = it) }
+        val got = everyPage { cursor, limit -> client.changes(address = address, since = since, cursor = cursor, limit = limit) }
         if (got.height < since) throw UnshieldedPassInvalid(reason = "changes since $since at height ${got.height}")
         val reason = unshieldedConflict(`in` = got.rows, after = wallet.state.outputs.map { it.row })
         if (reason != null) throw UnshieldedPassInvalid(reason = reason)
@@ -412,8 +412,8 @@ internal suspend fun readUnshielded(client: UnshieldedClient, wallet: Unshielded
         }
         read = UnshieldedRead(kind = "changes", pages = got.pages, rows = got.rows.size.toLong(), changed = changed, height = got.height)
     } else {
-        val all = everyPage { client.outputs(address = address, cursor = it) }
-        val after = everyPage { client.changes(address = address, since = all.height, cursor = it) }
+        val all = everyPage { cursor, limit -> client.outputs(address = address, cursor = cursor, limit = limit) }
+        val after = everyPage { cursor, limit -> client.changes(address = address, since = all.height, cursor = cursor, limit = limit) }
         if (after.height < all.height) throw UnshieldedPassInvalid(reason = "changes since ${all.height} at height ${after.height}")
         val reason = unshieldedConflict(`in` = all.rows + after.rows, after = emptyList())
         if (reason != null) throw UnshieldedPassInvalid(reason = reason)
@@ -469,8 +469,12 @@ internal suspend fun fillNightRows(client: UnshieldedClient, wallet: UnshieldedW
     if (missing.isEmpty()) return 0
     val address = wallet.address
     val lowest = lowest ?: missing.minOf { it.row.height }
-    val got = everyPage { cursor ->
-        if (lowest == 0L) client.outputs(address = address, cursor = cursor) else client.changes(address = address, since = lowest - 1, cursor = cursor)
+    val got = everyPage { cursor, limit ->
+        if (lowest == 0L) {
+            client.outputs(address = address, cursor = cursor, limit = limit)
+        } else {
+            client.changes(address = address, since = lowest - 1, cursor = cursor, limit = limit)
+        }
     }
     val given = HashMap<String, UnshieldedRow>()
     for (row in got.rows) given[row.key] = row

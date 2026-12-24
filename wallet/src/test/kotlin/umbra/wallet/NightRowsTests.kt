@@ -167,6 +167,7 @@ class NightRowsTests {
         assertEquals(2, fillNightRows(t.client, t.wallet))
         // Above the height before the lowest NIGHT row that lacks one (5): the rows at 5, 9 and 15's spend, a page each.
         assertEquals(listOf("changes since=4 200", "changes since=4 cursor 200"), t.mock.requests)
+        assertTrue("every page is asked for at the longest the server gives: ${t.mock.wire}", t.mock.wire.all { it.endsWith("&limit=1000") })
         val rows = t.wallet.state.outputs.map { it.row }
         assertEquals(held(whole).row, rows[0])
         assertEquals("another token's row is not read", held(other, framed = true).row, rows[1])
@@ -188,6 +189,7 @@ class NightRowsTests {
         t.wallet.state = t.wallet.state.copy(outputs = listOf(held(genesis, framed = true)), height = 20, hash = t.mock.hash(20))
         assertEquals(1, fillNightRows(t.client, t.wallet))
         assertEquals(listOf("outputs 200"), t.mock.requests)
+        assertTrue("every page is asked for at the longest the server gives: ${t.mock.wire}", t.mock.wire.all { it.endsWith("&limit=1000") })
         assertEquals(held(genesis).row, t.wallet.state.outputs[0].row)
     }
 
@@ -259,7 +261,7 @@ class NightRowsTests {
         // The failure of the read of `changes` above `since`, as the page is told it: its text names the request.
         suspend fun reason(since: Long): String {
             val error = try {
-                t.client.changes(address = address, since = since)
+                t.client.changes(address = address, since = since, limit = unshieldedPageLimit)
                 null
             } catch (e: Exception) {
                 e

@@ -139,6 +139,7 @@ class UnshieldedTests {
         }
         val read = readUnshielded(t.client, wallet)
         assertEquals(listOf("outputs 200", "outputs cursor 200", "outputs cursor 200", "changes since=20 200"), mock.requests)
+        assertTrue("every page is asked for at the longest the server gives: ${mock.wire}", mock.wire.all { it.endsWith("&limit=1000") })
         // Five rows as of 20, and block 21's two: the output it spent, the one it created.
         assertEquals(UnshieldedRead(kind = "outputs", pages = 4, rows = 7, changed = 7, height = 21), read)
         assertEquals(21L, wallet.state.height)
@@ -188,6 +189,7 @@ class UnshieldedTests {
         mock.create(23, 0, "7")
         val read = readUnshielded(t.client, wallet)
         assertEquals(listOf("changes since=20 200", "changes since=20 cursor 200"), mock.requests.drop(first))
+        assertTrue("every page is asked for at the longest the server gives: ${mock.wire}", mock.wire.all { it.endsWith("&limit=1000") })
         assertEquals(UnshieldedRead(kind = "changes", pages = 2, rows = 3, changed = 3, height = 23), read)
         assertEquals(4, wallet.state.outputs.size)
         assertEquals(a.intentHash, wallet.state.outputs[0].row.intentHash)
@@ -1346,9 +1348,9 @@ class UnshieldedTests {
         }
         assertEquals(
             listOf(
-                "GET /unshielded/outputs?address=mn_addr_preprod19kxg8sxrsty37elmm6yd68tuy7prryjst2r48eapf2fdtd8z4gpq88xj6h",
-                "GET /unshielded/outputs?address=mn_addr_preprod19kxg8sxrsty37elmm6yd68tuy7prryjst2r48eapf2fdtd8z4gpq88xj6h&cursor=7.2",
-                "GET /unshielded/changes?address=mn_addr_preprod19kxg8sxrsty37elmm6yd68tuy7prryjst2r48eapf2fdtd8z4gpq88xj6h&since=7",
+                "GET /unshielded/outputs?address=mn_addr_preprod19kxg8sxrsty37elmm6yd68tuy7prryjst2r48eapf2fdtd8z4gpq88xj6h&limit=1000",
+                "GET /unshielded/outputs?address=mn_addr_preprod19kxg8sxrsty37elmm6yd68tuy7prryjst2r48eapf2fdtd8z4gpq88xj6h&cursor=7.2&limit=1000",
+                "GET /unshielded/changes?address=mn_addr_preprod19kxg8sxrsty37elmm6yd68tuy7prryjst2r48eapf2fdtd8z4gpq88xj6h&since=7&limit=1000",
             ),
             mock.wire,
         )
